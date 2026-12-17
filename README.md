@@ -29,8 +29,10 @@ Unlike standalone advisory scanners such as `osv-scanner`, Asept pairs keyless O
 
 ## Install
 
-- **Prebuilt binaries:** download for Linux (`x86_64`/`aarch64`, `gnu` & static `musl`), macOS (Apple Silicon & Intel), or Windows (`x86_64`) from [GitHub Releases](https://github.com/mertakinstd/asept/releases) (verified via `SHA256SUMS` and GitHub build provenance attestations).
-- **From source** (`Rust 1.89+` and `git`): `cargo install --git https://github.com/mertakinstd/asept --locked`.
+- **Homebrew** (macOS & Linux): `brew install mertakinstd/tap/asept`
+- **Cargo prebuilt** ([cargo-binstall](https://github.com/cargo-bins/cargo-binstall)): `cargo binstall asept`
+- **Cargo from source** (`Rust 1.89+` and `git`): `cargo install asept --locked`
+- **Prebuilt binaries:** Linux (`x86_64`/`aarch64`, `gnu` & static `musl`), macOS (Apple Silicon & Intel), and Windows (`x86_64`) on [GitHub Releases](https://github.com/mertakinstd/asept/releases) (`SHA256SUMS` + build provenance attestations).
 
 ## Quick start
 
