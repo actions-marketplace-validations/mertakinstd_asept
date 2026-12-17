@@ -1,0 +1,17 @@
+- id: asept-staged
+  name: asept check --staged
+  description: Audit staged dependency manifests, lockfiles, and GitHub Actions workflows with Asept (builds via Cargo)
+  entry: asept check --staged
+  language: rust
+  pass_filenames: false
+  always_run: true
+  stages: [pre-commit]
+
+- id: asept-staged-system
+  name: asept check --staged (system)
+  description: Audit staged dependency manifests, lockfiles, and GitHub Actions workflows using a preinstalled asept binary on PATH
+  entry: asept check --staged
+  language: system
+  pass_filenames: false
+  always_run: true
+  stages: [pre-commit]

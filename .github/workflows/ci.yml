@@ -73,6 +73,23 @@ jobs:
           if not notes:
               raise SystemExit(f"No non-empty CHANGELOG.md section found for version {version}")
           out_path.write_text(notes + "\n", encoding="utf-8")
+
+          in_version = False
+          action_default = None
+          for line in pathlib.Path("action.yml").read_text(encoding="utf-8").splitlines():
+              if line == "  version:":
+                  in_version = True
+              elif in_version:
+                  if line.startswith("  ") and not line.startswith("    "):
+                      break
+                  m = re.match(r'^    default:\s*"([^"]+)"\s*$', line)
+                  if m:
+                      action_default = m.group(1)
+                      break
+          if action_default != f"v{version}":
+              raise SystemExit(
+                  f"action.yml default version {action_default!r} does not match expected v{version}"
+              )
           PY
           else
             tag="v${cargo_version}"

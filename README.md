@@ -78,7 +78,7 @@ Fingerprints omit versions (`rule|ecosystem|package|advisory|scope`), so ratchet
 ## Reference
 
 <details>
-<summary><strong>Policy cascade (<code>policy.toml</code> / <code>.asept.toml</code>), pre-commit hook, and waivers</strong></summary>
+<summary><strong>Policy cascade (<code>policy.toml</code> / <code>.asept.toml</code>), pre-commit, GitHub Actions, and waivers</strong></summary>
 
 ```toml
 # ~/.config/asept/policy.toml (overridden per-repo by <repo>/.asept.toml)
@@ -97,11 +97,29 @@ reason = "Migrating config loader off serde_yaml in Q1"
 expires = "2027-03-31"    # required UTC date; past expiry always exits 1
 ```
 
-Pre-commit hook (`.git/hooks/pre-commit`):
+`pre-commit` framework (`.pre-commit-config.yaml` — pin `rev` to a commit SHA or release tag; use `asept-staged-system` if `asept` is already on `PATH`):
+
+```yaml
+repos:
+  - repo: https://github.com/mertakinstd/asept
+    rev: <commit-sha>
+    hooks:
+      - id: asept-staged
+```
+
+Or a plain Git hook (`.git/hooks/pre-commit`):
 
 ```sh
 #!/bin/sh
 exec asept check --staged
+```
+
+GitHub Actions (downloads a SHA-256 verified release binary for Linux, macOS, or Windows):
+
+```yaml
+- uses: mertakinstd/asept@<commit-sha>
+  with:
+    args: check .
 ```
 
 Exclude subtrees or fleet repos via `.aseptignore` globs (`fixtures/`, `vendor/**`).
