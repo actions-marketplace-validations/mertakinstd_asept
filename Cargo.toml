@@ -18,6 +18,7 @@ exclude = [
   "isentrop.toml",
   "deny.toml",
   "docs/assets/",
+  "packaging/",
 ]
 
 [package.metadata.binstall]

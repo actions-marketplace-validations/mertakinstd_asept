@@ -2,6 +2,7 @@
 version = "0.1.0"
 entries = [
   "src/main.rs",
+  "packaging/pypi/build_wheels.py",
 ]
 
 [rules]
