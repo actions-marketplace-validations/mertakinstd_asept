@@ -1,0 +1,42 @@
+[package]
+name = "asept"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "Apache-2.0"
+repository = "https://github.com/mertakinstd/asept"
+homepage = "https://github.com/mertakinstd/asept"
+readme = "README.md"
+description = "Multi-ecosystem dependency and supply-chain control plane"
+keywords = ["security", "supply-chain", "osv", "dependencies", "cli"]
+categories = ["command-line-utilities", "development-tools"]
+exclude = [
+  ".github/",
+  ".isentrop/",
+  "isentrop.toml",
+  "deny.toml",
+  "docs/assets/",
+]
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
+
+[dependencies]
+globset = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+ureq = { version = "3.6", default-features = false, features = ["rustls", "gzip"] }
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
+opt-level = "s"

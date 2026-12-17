@@ -1,0 +1,272 @@
+use super::common::{
+    JsDepMap, ParsedJsEntry, collect_package_json_scopes, emit_deduped_js_deps,
+    extract_npm_alias_name, is_concrete_semver_like, is_local_js_protocol,
+    is_non_standard_npm_spec, is_standard_npm_url, propagate_scopes_by_name, record_js_entry,
+    split_npm_name_and_spec,
+};
+use crate::ir::{Ecosystem, Scope};
+use crate::parsers::common::{ParsedSurface, push_unparseable_d03};
+use serde_json::Value;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+struct BunEntry {
+    name: String,
+    concrete_version: Option<String>,
+    non_std_source: Option<String>,
+}
+
+pub(super) fn parse(
+    path: &str,
+    content: &str,
+    files: &BTreeMap<String, String>,
+    tracked_paths: &HashSet<String>,
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+) {
+    let cleaned = strip_jsonc(content);
+    let doc = match serde_json::from_str::<Value>(&cleaned) {
+        Ok(doc) => doc,
+        Err(e) => {
+            push_unparseable_d03(
+                out,
+                Ecosystem::Npm,
+                path,
+                format!("Failed to parse bun.lock ({path}): {e}"),
+            );
+            return;
+        }
+    };
+    let Some(obj) = doc.as_object() else {
+        push_unparseable_d03(
+            out,
+            Ecosystem::Npm,
+            path,
+            format!("Malformed bun.lock ({path}): expected JSON object"),
+        );
+        return;
+    };
+    if !obj.contains_key("lockfileVersion")
+        && !obj.contains_key("packages")
+        && !obj.contains_key("workspaces")
+    {
+        push_unparseable_d03(
+            out,
+            Ecosystem::Npm,
+            path,
+            format!("Unsupported or malformed bun.lock in {path}"),
+        );
+        return;
+    }
+
+    if obj.get("workspaces").is_some_and(|v| !v.is_object()) {
+        push_unparseable_d03(
+            out,
+            Ecosystem::Npm,
+            path,
+            format!("Malformed bun.lock ({path}): workspaces must be an object"),
+        );
+        return;
+    }
+
+    let mut seeds = collect_package_json_scopes(path, files, tracked_paths);
+    if let Some(workspaces) = obj.get("workspaces").and_then(Value::as_object) {
+        for ws in workspaces.values().filter_map(Value::as_object) {
+            collect_dep_names(ws.get("dependencies"), &mut seeds.runtime);
+            collect_dep_names(ws.get("optionalDependencies"), &mut seeds.runtime);
+            collect_dep_names(ws.get("devDependencies"), &mut seeds.dev);
+        }
+    }
+
+    let Some(packages_val) = obj.get("packages") else {
+        return;
+    };
+    let Some(packages) = packages_val.as_object() else {
+        push_unparseable_d03(
+            out,
+            Ecosystem::Npm,
+            path,
+            format!("Malformed bun.lock ({path}): packages must be an object"),
+        );
+        return;
+    };
+    if packages.values().any(|v| !v.is_array()) {
+        push_unparseable_d03(
+            out,
+            Ecosystem::Npm,
+            path,
+            format!("Malformed bun.lock ({path}): package entries must be arrays"),
+        );
+        return;
+    }
+
+    let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+    let parsed_entries: Vec<BunEntry> = packages
+        .values()
+        .filter_map(Value::as_array)
+        .filter_map(|arr| parse_bun_package_entry(arr, &mut edges))
+        .collect();
+
+    let propagated = propagate_scopes_by_name(&seeds.runtime, &seeds.dev, &edges);
+    let mut dedup: JsDepMap = BTreeMap::new();
+
+    for entry in parsed_entries {
+        let scope = propagated
+            .get(&entry.name)
+            .copied()
+            .unwrap_or(Scope::Runtime);
+        record_js_entry(
+            path,
+            ParsedJsEntry {
+                name: entry.name,
+                version: entry.concrete_version,
+                scope,
+                non_std_source: entry.non_std_source,
+            },
+            "bun package",
+            &mut dedup,
+            d04_seen,
+            out,
+        );
+    }
+
+    emit_deduped_js_deps(path, dedup, d04_seen, out);
+}
+
+fn parse_bun_package_entry(
+    arr: &[Value],
+    edges: &mut HashMap<String, Vec<String>>,
+) -> Option<BunEntry> {
+    let ident = arr.first().and_then(Value::as_str)?;
+    let (raw_name, raw_spec) = split_npm_name_and_spec(ident)?;
+    if is_local_js_protocol(raw_spec) {
+        return None;
+    }
+
+    let name = raw_name.to_string();
+    let url_opt = arr
+        .get(1)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let mut dep_names: HashSet<String> = HashSet::new();
+    for obj in arr.iter().skip(1).filter_map(Value::as_object) {
+        collect_dep_names(obj.get("dependencies"), &mut dep_names);
+        collect_dep_names(obj.get("optionalDependencies"), &mut dep_names);
+    }
+    if !dep_names.is_empty() {
+        edges.entry(name.clone()).or_default().extend(dep_names);
+    }
+
+    let non_std_source = if is_non_standard_npm_spec(raw_spec) {
+        Some(raw_spec.to_string())
+    } else if let Some(url) = url_opt
+        && !is_standard_npm_url(url)
+    {
+        Some(url.to_string())
+    } else {
+        None
+    };
+
+    let concrete_version = if is_concrete_semver_like(raw_spec) {
+        let ver = raw_spec.split('(').next().unwrap_or(raw_spec).trim();
+        (!ver.is_empty()).then(|| ver.to_string())
+    } else {
+        None
+    };
+
+    Some(BunEntry {
+        name,
+        concrete_version,
+        non_std_source,
+    })
+}
+
+fn collect_dep_names(val: Option<&Value>, out: &mut HashSet<String>) {
+    let Some(map) = val.and_then(Value::as_object) else {
+        return;
+    };
+    for (name, spec) in map {
+        out.insert(name.clone());
+        if let Some(spec_str) = spec.as_str()
+            && let Some(real) = extract_npm_alias_name(spec_str)
+        {
+            out.insert(real);
+        }
+    }
+}
+
+fn copy_json_string(bytes: &[u8], start: usize, out: &mut Vec<u8>) -> usize {
+    out.push(bytes[start]);
+    let mut i = start + 1;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        out.push(b);
+        i += 1;
+        if escaped {
+            escaped = false;
+        } else if b == b'\\' {
+            escaped = true;
+        } else if b == b'"' {
+            break;
+        }
+    }
+    i
+}
+
+fn strip_jsonc(input: &str) -> String {
+    // Pass 1: strip // line comments and /* ... */ block comments outside double-quoted strings.
+    let bytes = input.as_bytes();
+    let mut no_comments = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            i = copy_json_string(bytes, i, &mut no_comments);
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            no_comments.push(b' ');
+        } else {
+            no_comments.push(b);
+            i += 1;
+        }
+    }
+
+    // Pass 2: strip trailing commas before } or ] outside double-quoted strings.
+    let mut out = Vec::with_capacity(no_comments.len());
+    let mut j = 0usize;
+
+    while j < no_comments.len() {
+        let b = no_comments[j];
+        if b == b'"' {
+            j = copy_json_string(&no_comments, j, &mut out);
+        } else if b == b',' {
+            let mut k = j + 1;
+            while k < no_comments.len() && no_comments[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if k < no_comments.len() && (no_comments[k] == b'}' || no_comments[k] == b']') {
+                j += 1;
+            } else {
+                out.push(b);
+                j += 1;
+            }
+        } else {
+            out.push(b);
+            j += 1;
+        }
+    }
+
+    String::from_utf8(out).unwrap_or_default()
+}

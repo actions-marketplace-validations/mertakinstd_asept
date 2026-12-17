@@ -1,0 +1,383 @@
+use crate::ir::{Dependency, Ecosystem, LocalFinding, RuleId, Scope, Severity};
+use crate::parsers::common::{
+    ParsedSurface, has_any_sibling_or_ancestor_file, push_unlocked_d03, push_unparseable_d03,
+};
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::Path;
+
+const STANDARD_CRATES_IO_SOURCES: &[&str] = &[
+    "registry+https://github.com/rust-lang/crates.io-index",
+    "sparse+https://index.crates.io/",
+];
+
+#[derive(Debug, Deserialize)]
+struct CargoLock {
+    version: Option<toml::Value>,
+    root: Option<toml::Value>,
+    #[serde(default)]
+    package: Vec<LockPackage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct LockPackage {
+    name: String,
+    version: String,
+    source: Option<String>,
+    #[serde(default)]
+    dependencies: Vec<String>,
+}
+
+#[derive(Default)]
+struct ManifestScopes {
+    runtime: HashSet<String>,
+    build: HashSet<String>,
+    dev: HashSet<String>,
+}
+
+pub fn parse(
+    files: &BTreeMap<String, String>,
+    tracked_paths: &HashSet<String>,
+    scope_only_paths: &HashSet<String>,
+    out: &mut ParsedSurface,
+) {
+    let mut scopes_by_dir: HashMap<String, ManifestScopes> = HashMap::new();
+    let mut d04_seen: HashSet<String> = HashSet::new();
+
+    parse_cargo_manifests(
+        files,
+        tracked_paths,
+        scope_only_paths,
+        &mut scopes_by_dir,
+        &mut d04_seen,
+        out,
+    );
+    parse_cargo_locks(files, &scopes_by_dir, &mut d04_seen, out);
+}
+
+fn parse_cargo_manifests(
+    files: &BTreeMap<String, String>,
+    tracked_paths: &HashSet<String>,
+    scope_only_paths: &HashSet<String>,
+    scopes_by_dir: &mut HashMap<String, ManifestScopes>,
+    d04_seen: &mut HashSet<String>,
+    out: &mut ParsedSurface,
+) {
+    for (path, content) in files {
+        if Path::new(path).file_name().and_then(|s| s.to_str()) != Some("Cargo.toml") {
+            continue;
+        }
+        let emit_findings = !scope_only_paths.contains(path);
+        let doc = match toml::from_str::<toml::Value>(content) {
+            Ok(doc) => doc,
+            Err(e) => {
+                if emit_findings {
+                    push_unparseable_d03(
+                        out,
+                        Ecosystem::Cargo,
+                        path,
+                        format!("Failed to parse Cargo.toml ({path}): {e}"),
+                    );
+                }
+                continue;
+            }
+        };
+
+        let dir = Path::new(path)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("")
+            .to_string();
+        let entry = scopes_by_dir.entry(dir).or_default();
+
+        let mut has_external_deps = false;
+        collect_scoped_dep_tables(
+            &doc,
+            path,
+            entry,
+            &mut has_external_deps,
+            emit_findings.then_some((&mut *d04_seen, &mut *out)),
+        );
+
+        // Scan [workspace.dependencies] for D04 sources only; member Cargo.toml files
+        // determine whether each inherited workspace dependency is runtime, build, or dev.
+        if emit_findings
+            && let Some(ws_deps) = doc.get("workspace").and_then(|w| w.get("dependencies"))
+        {
+            collect_dep_table(
+                Some(ws_deps),
+                Scope::Runtime,
+                path,
+                None,
+                &mut has_external_deps,
+                Some((&mut *d04_seen, &mut *out)),
+            );
+        }
+
+        if let Some(targets) = doc.get("target").and_then(|t| t.as_table()) {
+            for target_val in targets.values() {
+                collect_scoped_dep_tables(
+                    target_val,
+                    path,
+                    entry,
+                    &mut has_external_deps,
+                    emit_findings.then_some((&mut *d04_seen, &mut *out)),
+                );
+            }
+        }
+
+        if emit_findings
+            && has_external_deps
+            && !has_any_sibling_or_ancestor_file(path, &["Cargo.lock"], files, tracked_paths)
+        {
+            let pkg_name = doc
+                .get("package")
+                .and_then(|p| p.get("name"))
+                .and_then(|n| n.as_str())
+                .unwrap_or(path.as_str())
+                .to_string();
+            push_unlocked_d03(
+                out,
+                Ecosystem::Cargo,
+                pkg_name,
+                path,
+                format!(
+                    "Cargo manifest {path} declares external dependencies without a Cargo.lock"
+                ),
+            );
+        }
+    }
+}
+
+fn parse_cargo_locks(
+    files: &BTreeMap<String, String>,
+    scopes_by_dir: &HashMap<String, ManifestScopes>,
+    d04_seen: &mut HashSet<String>,
+    out: &mut ParsedSurface,
+) {
+    for (path, content) in files {
+        if Path::new(path).file_name().and_then(|s| s.to_str()) != Some("Cargo.lock") {
+            continue;
+        }
+        let lock = match toml::from_str::<CargoLock>(content) {
+            Ok(lock) => lock,
+            Err(e) => {
+                push_unparseable_d03(
+                    out,
+                    Ecosystem::Cargo,
+                    path,
+                    format!("Failed to parse Cargo.lock ({path}): {e}"),
+                );
+                continue;
+            }
+        };
+        if lock.version.is_none() && lock.root.is_none() && lock.package.is_empty() {
+            push_unparseable_d03(
+                out,
+                Ecosystem::Cargo,
+                path,
+                format!("Empty or malformed Cargo.lock ({path})"),
+            );
+            continue;
+        }
+
+        let lock_dir = Path::new(path)
+            .parent()
+            .and_then(|p| p.to_str())
+            .unwrap_or("");
+        let merged_scopes = merge_scopes_under_dir(lock_dir, scopes_by_dir);
+        let scope_map = propagate_lock_scopes(&lock.package, &merged_scopes);
+
+        for (idx, pkg) in lock.package.iter().enumerate() {
+            let Some(source_str) = pkg.source.as_deref() else {
+                // Local workspace/path crate: skip OSV query.
+                continue;
+            };
+
+            let scope = scope_map.get(&idx).copied().unwrap_or(Scope::Runtime);
+            if !STANDARD_CRATES_IO_SOURCES.contains(&source_str)
+                && d04_seen.insert(pkg.name.clone())
+            {
+                out.local_findings.push(LocalFinding {
+                    rule: RuleId::D04,
+                    ecosystem: Ecosystem::Cargo,
+                    package: pkg.name.clone(),
+                    version: Some(pkg.version.clone()),
+                    scope,
+                    manifest_path: path.clone(),
+                    advisory: "non-standard-source".to_string(),
+                    severity: Severity::High,
+                    summary: format!("Non-standard Cargo source: {source_str}"),
+                });
+            }
+
+            out.deps.push(Dependency {
+                ecosystem: Ecosystem::Cargo,
+                name: pkg.name.clone(),
+                version: Some(pkg.version.clone()),
+                commit: None,
+                scope,
+                manifest_path: path.clone(),
+            });
+        }
+    }
+}
+
+fn collect_scoped_dep_tables(
+    container: &toml::Value,
+    manifest_path: &str,
+    entry: &mut ManifestScopes,
+    has_external: &mut bool,
+    mut emit_out: Option<(&mut HashSet<String>, &mut ParsedSurface)>,
+) {
+    for (key, scope, names) in [
+        ("dependencies", Scope::Runtime, &mut entry.runtime),
+        ("build-dependencies", Scope::Build, &mut entry.build),
+        ("dev-dependencies", Scope::Dev, &mut entry.dev),
+    ] {
+        let sub_out = emit_out.as_mut().map(|(s, o)| (&mut **s, &mut **o));
+        collect_dep_table(
+            container.get(key),
+            scope,
+            manifest_path,
+            Some(names),
+            has_external,
+            sub_out,
+        );
+    }
+}
+
+fn collect_dep_table(
+    table_val: Option<&toml::Value>,
+    scope: Scope,
+    manifest_path: &str,
+    mut names_out: Option<&mut HashSet<String>>,
+    has_external: &mut bool,
+    mut emit_out: Option<(&mut HashSet<String>, &mut ParsedSurface)>,
+) {
+    let Some(table) = table_val.and_then(|v| v.as_table()) else {
+        return;
+    };
+    for (key, val) in table {
+        let pkg_name = val
+            .as_table()
+            .and_then(|t| t.get("package"))
+            .and_then(|p| p.as_str())
+            .unwrap_or(key.as_str())
+            .to_string();
+        if let Some(names) = names_out.as_deref_mut() {
+            names.insert(pkg_name.clone());
+        }
+
+        let is_path_only = val.as_table().is_some_and(|t| {
+            t.contains_key("path") && !t.contains_key("version") && !t.contains_key("git")
+        });
+        if !is_path_only {
+            *has_external = true;
+        }
+
+        if let Some((d04_seen, out)) = emit_out.as_mut()
+            && let Some(git_url) = val
+                .as_table()
+                .and_then(|t| t.get("git"))
+                .and_then(|g| g.as_str())
+            && d04_seen.insert(pkg_name.clone())
+        {
+            out.local_findings.push(LocalFinding {
+                rule: RuleId::D04,
+                ecosystem: Ecosystem::Cargo,
+                package: pkg_name,
+                version: None,
+                scope,
+                manifest_path: manifest_path.to_string(),
+                advisory: "non-standard-source".to_string(),
+                severity: Severity::High,
+                summary: format!("Git dependency in {manifest_path}: {git_url}"),
+            });
+        }
+    }
+}
+
+fn merge_scopes_under_dir(
+    lock_dir: &str,
+    scopes_by_dir: &HashMap<String, ManifestScopes>,
+) -> ManifestScopes {
+    let mut merged = ManifestScopes::default();
+    let prefix = if lock_dir.is_empty() {
+        String::new()
+    } else {
+        format!("{lock_dir}/")
+    };
+    for (dir, sc) in scopes_by_dir {
+        if dir == lock_dir || dir.starts_with(&prefix) || lock_dir.is_empty() {
+            merged.runtime.extend(sc.runtime.iter().cloned());
+            merged.build.extend(sc.build.iter().cloned());
+            merged.dev.extend(sc.dev.iter().cloned());
+        }
+    }
+    merged
+}
+
+fn propagate_lock_scopes(
+    packages: &[LockPackage],
+    roots: &ManifestScopes,
+) -> HashMap<usize, Scope> {
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, pkg) in packages.iter().enumerate() {
+        by_name.entry(pkg.name.as_str()).or_default().push(idx);
+    }
+
+    let mut result: HashMap<usize, Scope> = HashMap::new();
+    // Propagate in priority order: Runtime > Build > Dev.
+    // Never expand outgoing Cargo.lock edges of local workspace packages (source.is_none()),
+    // because Cargo merges runtime + build + dev deps of a member into one flat list.
+    for (seed_names, scope) in [
+        (&roots.runtime, Scope::Runtime),
+        (&roots.build, Scope::Build),
+        (&roots.dev, Scope::Dev),
+    ] {
+        let mut queue = VecDeque::new();
+        let mut try_visit = |idx: usize, queue: &mut VecDeque<usize>| {
+            if packages[idx].source.is_some()
+                && result
+                    .get(&idx)
+                    .is_none_or(|&prev| scope_rank(scope) > scope_rank(prev))
+            {
+                result.insert(idx, scope);
+                queue.push_back(idx);
+            }
+        };
+        for name in seed_names {
+            if let Some(indices) = by_name.get(name.as_str()) {
+                for &idx in indices {
+                    try_visit(idx, &mut queue);
+                }
+            }
+        }
+        while let Some(curr) = queue.pop_front() {
+            for dep_spec in &packages[curr].dependencies {
+                let mut parts = dep_spec.split_whitespace();
+                let Some(dep_name) = parts.next() else {
+                    continue;
+                };
+                let dep_ver = parts.next();
+                if let Some(candidates) = by_name.get(dep_name) {
+                    for &next_idx in candidates {
+                        if dep_ver.is_none_or(|ver| packages[next_idx].version == ver) {
+                            try_visit(next_idx, &mut queue);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+const fn scope_rank(scope: Scope) -> u8 {
+    match scope {
+        Scope::Runtime | Scope::Ci => 3,
+        Scope::Build => 2,
+        Scope::Dev => 1,
+    }
+}

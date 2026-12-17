@@ -1,0 +1,324 @@
+use crate::ir::{Dependency, Ecosystem, LocalFinding, RuleId, Scope, Severity};
+use crate::parsers::common::{
+    ParsedSurface, has_sibling_file, push_unlocked_d03, push_unparseable_d03, sibling_path,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+
+pub fn parse(
+    files: &BTreeMap<String, String>,
+    tracked_paths: &HashSet<String>,
+    scope_only_paths: &HashSet<String>,
+    out: &mut ParsedSurface,
+) {
+    let mut mod_require_counts: HashMap<String, usize> = HashMap::new();
+    for (path, content) in files {
+        if Path::new(path).file_name().and_then(|s| s.to_str()) != Some("go.mod") {
+            continue;
+        }
+        let emit_output = !scope_only_paths.contains(path);
+        if let Some(require_count) =
+            parse_go_mod(path, content, files, tracked_paths, emit_output, out)
+        {
+            mod_require_counts.insert(sibling_path(path, "go.sum"), require_count);
+        }
+    }
+
+    for (path, content) in files {
+        if Path::new(path).file_name().and_then(|s| s.to_str()) != Some("go.sum") {
+            continue;
+        }
+        validate_go_sum(path, content, &mod_require_counts, out);
+    }
+}
+
+fn parse_go_mod(
+    path: &str,
+    content: &str,
+    files: &BTreeMap<String, String>,
+    tracked_paths: &HashSet<String>,
+    emit_output: bool,
+    out: &mut ParsedSurface,
+) -> Option<usize> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Block {
+        None,
+        Require,
+        Replace,
+        Other,
+    }
+
+    let mut block = Block::None;
+    let mut has_module_directive = false;
+    let mut has_invalid = false;
+    let mut module_name = path.to_string();
+    let mut require_count = 0usize;
+    let mut mod_deps: Vec<Dependency> = Vec::new();
+    let mut mod_findings: Vec<LocalFinding> = Vec::new();
+
+    for raw_line in content.lines() {
+        let code = strip_go_comment(raw_line).trim();
+        if code.is_empty() {
+            continue;
+        }
+
+        let mut dispatch = |kind: Block, entry: &str| match kind {
+            Block::Require => {
+                if parse_require_entry(entry, path, &mut mod_deps) {
+                    require_count += 1;
+                } else {
+                    has_invalid = true;
+                }
+            }
+            Block::Replace => {
+                if !parse_replace_entry(entry, path, &mut mod_findings) {
+                    has_invalid = true;
+                }
+            }
+            Block::Other | Block::None => {}
+        };
+
+        if block != Block::None {
+            if code == ")" {
+                block = Block::None;
+            } else {
+                dispatch(block, code);
+            }
+            continue;
+        }
+
+        if code == ")" {
+            has_invalid = true;
+            continue;
+        }
+
+        if let Some(rest) = code
+            .strip_prefix("module")
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
+            let name = rest.trim().trim_matches('"');
+            if name.is_empty() {
+                has_invalid = true;
+            } else {
+                has_module_directive = true;
+                module_name = name.to_string();
+            }
+            continue;
+        }
+
+        if let Some(rest) = code
+            .strip_prefix("go")
+            .or_else(|| code.strip_prefix("toolchain"))
+            .filter(|r| r.starts_with(char::is_whitespace))
+        {
+            if rest.trim().is_empty() {
+                has_invalid = true;
+            }
+            continue;
+        }
+
+        let mut matched_directive = false;
+        for (keyword, kind) in [
+            ("require", Block::Require),
+            ("replace", Block::Replace),
+            ("exclude", Block::Other),
+            ("retract", Block::Other),
+            ("godebug", Block::Other),
+            ("tool", Block::Other),
+            ("ignore", Block::Other),
+        ] {
+            if let Some(after) = strip_directive(code, keyword) {
+                matched_directive = true;
+                if let Some(inner) = strip_single_line_parens(after) {
+                    if !inner.is_empty() {
+                        dispatch(kind, inner);
+                    }
+                } else if let Some(rest) = after.strip_prefix('(') {
+                    let trimmed = rest.trim();
+                    if !trimmed.is_empty() {
+                        dispatch(kind, trimmed);
+                    }
+                    block = kind;
+                } else if after.is_empty() {
+                    has_invalid = true;
+                } else {
+                    dispatch(kind, after);
+                }
+                break;
+            }
+        }
+        if !matched_directive {
+            has_invalid = true;
+        }
+    }
+
+    if !has_module_directive || block != Block::None || has_invalid {
+        if emit_output {
+            push_unparseable_d03(
+                out,
+                Ecosystem::Go,
+                path,
+                format!("Unrecognized or malformed go.mod in {path}"),
+            );
+        }
+        return None;
+    }
+
+    if emit_output {
+        out.deps.extend(mod_deps);
+        out.local_findings.extend(mod_findings);
+
+        if require_count > 0 && !has_sibling_file(path, "go.sum", files, tracked_paths) {
+            push_unlocked_d03(
+                out,
+                Ecosystem::Go,
+                module_name,
+                path,
+                format!("go.mod ({path}) declares requirements without a sibling go.sum"),
+            );
+        }
+    }
+
+    Some(require_count)
+}
+
+fn validate_go_sum(
+    path: &str,
+    content: &str,
+    mod_require_counts: &HashMap<String, usize>,
+    out: &mut ParsedSurface,
+) {
+    let mut valid_entries = 0usize;
+    let mut has_invalid = false;
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() != 3
+            || parts[2]
+                .split_once(':')
+                .is_none_or(|(alg, digest)| alg.is_empty() || digest.is_empty())
+        {
+            has_invalid = true;
+            break;
+        }
+        valid_entries += 1;
+    }
+
+    let normalized = path.replace('\\', "/");
+    let expected_non_empty = mod_require_counts
+        .get(&normalized)
+        .is_some_and(|&count| count > 0);
+    if has_invalid || (valid_entries == 0 && expected_non_empty) {
+        push_unparseable_d03(
+            out,
+            Ecosystem::Go,
+            path,
+            format!("Unrecognized or malformed go.sum in {path}"),
+        );
+    }
+}
+
+fn strip_directive<'a>(code: &'a str, keyword: &str) -> Option<&'a str> {
+    let rest = code.strip_prefix(keyword)?;
+    if rest.starts_with('(') || rest.starts_with(char::is_whitespace) {
+        Some(rest.trim())
+    } else {
+        None
+    }
+}
+
+fn strip_single_line_parens(s: &str) -> Option<&str> {
+    let inner = s.strip_prefix('(')?.strip_suffix(')')?;
+    Some(inner.trim())
+}
+
+fn parse_require_entry(entry: &str, manifest_path: &str, deps: &mut Vec<Dependency>) -> bool {
+    let parts: Vec<&str> = entry.split_whitespace().collect();
+    if parts.len() != 2 {
+        return false;
+    }
+    let name = parts[0].trim_matches('"');
+    let version = parts[1].trim_matches('"');
+    if name.is_empty() || version.is_empty() {
+        return false;
+    }
+    deps.push(Dependency {
+        ecosystem: Ecosystem::Go,
+        name: name.to_string(),
+        version: Some(version.to_string()),
+        commit: None,
+        scope: Scope::Runtime,
+        manifest_path: manifest_path.to_string(),
+    });
+    true
+}
+
+fn parse_replace_entry(entry: &str, manifest_path: &str, findings: &mut Vec<LocalFinding>) -> bool {
+    let Some((lhs, rhs)) = entry.split_once("=>") else {
+        return false;
+    };
+    let pkg = lhs
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches('"');
+    let target = rhs
+        .split_whitespace()
+        .next()
+        .unwrap_or("")
+        .trim_matches('"');
+    if pkg.is_empty() || target.is_empty() {
+        return false;
+    }
+    if target.starts_with("git+") || target.contains("://") {
+        findings.push(LocalFinding {
+            rule: RuleId::D04,
+            ecosystem: Ecosystem::Go,
+            package: pkg.to_string(),
+            version: None,
+            scope: Scope::Runtime,
+            manifest_path: manifest_path.to_string(),
+            advisory: "non-standard-source".to_string(),
+            severity: Severity::High,
+            summary: format!("Non-local URL replace in {manifest_path}: {target}"),
+        });
+    }
+    true
+}
+
+fn strip_go_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut in_raw = false;
+    for i in 0..bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_raw {
+            if b == b'`' {
+                in_raw = false;
+            }
+        } else if b == b'"' {
+            in_double = true;
+        } else if b == b'`' {
+            in_raw = true;
+        } else if b == b'/'
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'/'
+            && (i == 0 || bytes[i - 1] != b':')
+        {
+            return &line[..i];
+        }
+    }
+    line
+}

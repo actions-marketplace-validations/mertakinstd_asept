@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" role="img" aria-labelledby="title desc">
+<title id="title">Asept</title>
+<desc id="desc">Sealed five-node perimeter enclosing a clean sterile core.</desc>
+<defs><linearGradient id="mtile" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#17212D"/><stop offset="1" stop-color="#0A0F15"/></linearGradient></defs>
+<rect x="4" y="4" width="120" height="120" rx="28" fill="url(#mtile)"/><path d="M64 27.5 L102.04 55.14 L87.51 99.86 L40.49 99.86 L25.96 55.14 Z" fill="#2DD4BF" fill-opacity="0.12" stroke="#E8F0F4" stroke-width="6" stroke-linejoin="round"/><circle cx="64" cy="27.5" r="8.5" fill="#0D131A" stroke="#2DD4BF" stroke-width="4.5"/><circle cx="102.04" cy="55.14" r="8.5" fill="#0D131A" stroke="#2DD4BF" stroke-width="4.5"/><circle cx="87.51" cy="99.86" r="8.5" fill="#0D131A" stroke="#2DD4BF" stroke-width="4.5"/><circle cx="40.49" cy="99.86" r="8.5" fill="#0D131A" stroke="#2DD4BF" stroke-width="4.5"/><circle cx="25.96" cy="55.14" r="8.5" fill="#0D131A" stroke="#2DD4BF" stroke-width="4.5"/><circle cx="64" cy="67.5" r="7" fill="#E8F0F4"/><rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="1.5"/>
+</svg>

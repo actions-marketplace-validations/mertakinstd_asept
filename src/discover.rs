@@ -1,0 +1,549 @@
+use crate::ir::AseptError;
+use crate::policy::{GlobalPolicy, Policy};
+use globset::{Glob, GlobSet, GlobSetBuilder};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Default)]
+pub struct SurfaceFiles {
+    pub files: BTreeMap<String, String>,
+    pub tracked_paths: HashSet<String>,
+    pub scope_only_paths: HashSet<String>,
+    pub unreadable_paths: BTreeMap<String, String>,
+}
+
+const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv"];
+const FLEET_IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv", ".worktrees"];
+
+fn file_name(path: &str) -> Option<&str> {
+    Path::new(path).file_name().and_then(|s| s.to_str())
+}
+
+fn is_surface_path(rel_path: &str) -> bool {
+    let Some(name) = file_name(rel_path) else {
+        return false;
+    };
+    if matches!(
+        name,
+        "Cargo.toml"
+            | "Cargo.lock"
+            | "package.json"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock"
+            | "uv.lock"
+            | "poetry.lock"
+            | "Pipfile.lock"
+            | "Pipfile"
+            | "pyproject.toml"
+            | "go.mod"
+            | "go.sum"
+    ) || (name.starts_with("requirements") && name.ends_with(".txt"))
+    {
+        return true;
+    }
+    let normalized = rel_path.replace('\\', "/");
+    normalized
+        .strip_prefix(".github/workflows/")
+        .is_some_and(|rest| {
+            !rest.contains('/') && (rest.ends_with(".yml") || rest.ends_with(".yaml"))
+        })
+}
+
+fn has_ignored_component(rel_path: &str) -> bool {
+    Path::new(rel_path).components().any(|c| match c {
+        Component::Normal(os) => os.to_str().is_some_and(|s| IGNORED_DIRS.contains(&s)),
+        _ => false,
+    })
+}
+
+fn load_ignore_set(root: &Path) -> Result<GlobSet, AseptError> {
+    let path = root.join(".aseptignore");
+    let mut builder = GlobSetBuilder::new();
+    if path.exists() {
+        let raw = fs::read_to_string(&path)
+            .map_err(|e| AseptError::Io(format!("read {}: {e}", path.display())))?;
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let parse_glob = |pat: &str| {
+                Glob::new(pat).map_err(|e| {
+                    AseptError::Config(format!(
+                        "invalid glob '{trimmed}' in {}: {e}",
+                        path.display()
+                    ))
+                })
+            };
+            if let Some(dir) = trimmed.strip_suffix('/') {
+                builder.add(parse_glob(dir)?);
+                builder.add(parse_glob(&format!("{dir}/**"))?);
+            } else {
+                builder.add(parse_glob(trimmed)?);
+            }
+        }
+    }
+    builder
+        .build()
+        .map_err(|e| AseptError::Config(format!("build ignore set: {e}")))
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, AseptError> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|e| AseptError::Git(format!("failed to execute git: {e}")))?;
+    if !out.status.success() {
+        return Err(AseptError::Git(format!(
+            "git {} failed in {}: {}",
+            args.join(" "),
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    Ok(out.stdout)
+}
+
+fn git_null_paths(repo_root: &Path, args: &[&str]) -> Result<Vec<String>, AseptError> {
+    let stdout = run_git(repo_root, args)?;
+    Ok(stdout
+        .split(|&b| b == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .collect())
+}
+
+fn git_staged_index_entries(
+    repo_root: &Path,
+    ignore: &GlobSet,
+) -> Result<(HashSet<String>, HashSet<String>), AseptError> {
+    let stdout = run_git(repo_root, &["ls-files", "-s", "-z"])?;
+    let mut tracked_paths = HashSet::new();
+    let mut staged_non_regular = HashSet::new();
+    for entry in stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
+        let line = String::from_utf8_lossy(entry);
+        let Some((meta, path)) = line.split_once('\t') else {
+            continue;
+        };
+        if path.is_empty() || has_ignored_component(path) || ignore.is_match(path) {
+            continue;
+        }
+        let mut parts = meta.split_whitespace();
+        let mode = parts.next();
+        let _oid = parts.next();
+        let stage = parts.next();
+        if stage != Some("0") {
+            continue;
+        }
+        let path_owned = path.to_string();
+        match mode {
+            Some("100644" | "100755") => {
+                tracked_paths.insert(path_owned);
+            }
+            Some("120000" | "160000") => {
+                staged_non_regular.insert(path_owned);
+            }
+            _ => {}
+        }
+    }
+    Ok((tracked_paths, staged_non_regular))
+}
+
+enum WorkingTreeFile {
+    Missing,
+    Regular(PathBuf),
+    Unreadable(String),
+}
+
+fn inspect_working_tree_surface(
+    repo_root: &Path,
+    rel: &str,
+) -> Result<WorkingTreeFile, AseptError> {
+    let components: Vec<Component<'_>> = Path::new(rel).components().collect();
+    let mut cursor = repo_root.to_path_buf();
+    for (idx, comp) in components.iter().enumerate() {
+        cursor.push(comp);
+        let is_last = idx + 1 == components.len();
+        match fs::symlink_metadata(&cursor) {
+            Ok(meta) if is_last => {
+                if !meta.file_type().is_file() {
+                    return Ok(WorkingTreeFile::Unreadable(
+                        "Unreadable surface file (not a regular file: symlink or special file)"
+                            .to_string(),
+                    ));
+                }
+                return Ok(WorkingTreeFile::Regular(cursor));
+            }
+            Ok(meta) => {
+                if !meta.file_type().is_dir() {
+                    return Ok(WorkingTreeFile::Unreadable(
+                        "Unreadable surface file (parent path is a symlink or non-directory)"
+                            .to_string(),
+                    ));
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                return Ok(WorkingTreeFile::Missing);
+            }
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                return Ok(WorkingTreeFile::Unreadable(format!(
+                    "Unreadable surface file (permission denied: {e})"
+                )));
+            }
+            Err(e) => {
+                return Err(AseptError::Io(format!(
+                    "metadata {}: {e}",
+                    cursor.display()
+                )));
+            }
+        }
+    }
+    Ok(WorkingTreeFile::Missing)
+}
+
+fn decode_utf16(rest: &[u8], le: bool) -> Result<String, &'static str> {
+    let (chunks, rem) = rest.as_chunks::<2>();
+    if !rem.is_empty() {
+        return Err(if le {
+            "odd byte count in UTF-16 LE file"
+        } else {
+            "odd byte count in UTF-16 BE file"
+        });
+    }
+    let convert = if le {
+        u16::from_le_bytes
+    } else {
+        u16::from_be_bytes
+    };
+    let units: Vec<u16> = chunks.iter().copied().map(convert).collect();
+    String::from_utf16(&units).map_err(|_| {
+        if le {
+            "invalid UTF-16 LE"
+        } else {
+            "invalid UTF-16 BE"
+        }
+    })
+}
+
+fn decode_surface_bytes(bytes: &[u8]) -> Result<String, &'static str> {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest)
+            .map(str::to_owned)
+            .map_err(|_| "invalid UTF-8 after BOM");
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16(rest, true);
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16(rest, false);
+    }
+    String::from_utf8(bytes.to_vec()).map_err(|_| "invalid UTF-8")
+}
+
+fn git_show_staged_bytes(repo_root: &Path, rel_path: &str) -> Result<Vec<u8>, AseptError> {
+    let spec = format!(":{rel_path}");
+    run_git(repo_root, &["show", &spec])
+}
+
+pub fn resolve_repo_root(target: &Path) -> Result<PathBuf, AseptError> {
+    if !target.exists() {
+        return Err(AseptError::Cli(format!(
+            "target path does not exist: {}",
+            target.display()
+        )));
+    }
+    let dir = if target.is_file() {
+        target.parent().unwrap_or(target)
+    } else {
+        target
+    };
+    let stdout = run_git(dir, &["rev-parse", "--show-toplevel"])?;
+    let top = String::from_utf8_lossy(&stdout).trim().to_string();
+    if top.is_empty() {
+        return Err(AseptError::Git(format!(
+            "empty git toplevel for {}",
+            dir.display()
+        )));
+    }
+    Ok(PathBuf::from(top))
+}
+
+fn load_staged_companion_manifests(
+    repo_root: &Path,
+    ignore: &GlobSet,
+    tracked_paths: &HashSet<String>,
+    staged_non_regular: &HashSet<String>,
+    files: &mut BTreeMap<String, String>,
+    scope_only_paths: &mut HashSet<String>,
+) {
+    let pairs: &[(&[&str], &str)] = &[
+        (&["Cargo.lock"], "Cargo.toml"),
+        (&["pnpm-lock.yaml", "yarn.lock", "bun.lock"], "package.json"),
+        (&["go.sum"], "go.mod"),
+    ];
+    for &(lock_names, manifest_name) in pairs {
+        let lock_dirs: Vec<String> = files
+            .keys()
+            .filter(|p| file_name(p).is_some_and(|n| lock_names.contains(&n)))
+            .map(|p| {
+                Path::new(p)
+                    .parent()
+                    .and_then(|d| d.to_str())
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect();
+        if lock_dirs.is_empty() {
+            continue;
+        }
+        let candidates: Vec<String> = tracked_paths
+            .iter()
+            .filter(|p| {
+                !files.contains_key(*p)
+                    && !staged_non_regular.contains(*p)
+                    && !has_ignored_component(p)
+                    && !ignore.is_match(p)
+                    && file_name(p) == Some(manifest_name)
+                    && lock_dirs
+                        .iter()
+                        .any(|dir| dir.is_empty() || p.starts_with(&format!("{dir}/")))
+            })
+            .cloned()
+            .collect();
+        for manifest_rel in candidates {
+            if let Ok(raw) = git_show_staged_bytes(repo_root, &manifest_rel)
+                && let Ok(content) = decode_surface_bytes(&raw)
+            {
+                scope_only_paths.insert(manifest_rel.clone());
+                files.insert(manifest_rel, content);
+            }
+        }
+    }
+}
+
+pub fn discover_repo_surface(repo_root: &Path, staged: bool) -> Result<SurfaceFiles, AseptError> {
+    let ignore = load_ignore_set(repo_root)?;
+
+    if staged {
+        let staged_paths = git_null_paths(
+            repo_root,
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "--diff-filter=ACMR",
+                "-z",
+            ],
+        )?;
+        let relevant: Vec<String> = staged_paths
+            .into_iter()
+            .filter(|p| !has_ignored_component(p) && !ignore.is_match(p) && is_surface_path(p))
+            .collect();
+
+        if relevant.is_empty() {
+            return Ok(SurfaceFiles::default());
+        }
+
+        let (mut tracked_paths, staged_non_regular) = git_staged_index_entries(repo_root, &ignore)?;
+        let mut files = BTreeMap::new();
+        let mut unreadable_paths = BTreeMap::new();
+        for rel in relevant {
+            if staged_non_regular.contains(&rel) || !tracked_paths.contains(&rel) {
+                tracked_paths.insert(rel.clone());
+                unreadable_paths.insert(
+                    rel,
+                    "Unreadable staged surface file (not a regular file: symlink or special index entry)"
+                        .to_string(),
+                );
+                continue;
+            }
+            let raw = git_show_staged_bytes(repo_root, &rel)?;
+            match decode_surface_bytes(&raw) {
+                Ok(content) => {
+                    files.insert(rel, content);
+                }
+                Err(reason) => {
+                    unreadable_paths
+                        .insert(rel, format!("Unreadable staged surface file ({reason})"));
+                }
+            }
+        }
+
+        let mut scope_only_paths = HashSet::new();
+        load_staged_companion_manifests(
+            repo_root,
+            &ignore,
+            &tracked_paths,
+            &staged_non_regular,
+            &mut files,
+            &mut scope_only_paths,
+        );
+
+        return Ok(SurfaceFiles {
+            files,
+            tracked_paths,
+            scope_only_paths,
+            unreadable_paths,
+        });
+    }
+
+    let tracked = git_null_paths(repo_root, &["ls-files", "-z"])?;
+    let mut tracked_paths = HashSet::new();
+    let mut files = BTreeMap::new();
+    let mut unreadable_paths = BTreeMap::new();
+
+    for rel in tracked {
+        if has_ignored_component(&rel) || ignore.is_match(&rel) || !is_surface_path(&rel) {
+            continue;
+        }
+        match inspect_working_tree_surface(repo_root, &rel)? {
+            WorkingTreeFile::Missing => continue,
+            WorkingTreeFile::Unreadable(reason) => {
+                tracked_paths.insert(rel.clone());
+                unreadable_paths.insert(rel, reason);
+            }
+            WorkingTreeFile::Regular(full) => match fs::read(&full) {
+                Ok(bytes) => {
+                    tracked_paths.insert(rel.clone());
+                    match decode_surface_bytes(&bytes) {
+                        Ok(content) => {
+                            files.insert(rel, content);
+                        }
+                        Err(reason) => {
+                            unreadable_paths
+                                .insert(rel, format!("Unreadable surface file ({reason})"));
+                        }
+                    }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                    tracked_paths.insert(rel.clone());
+                    unreadable_paths.insert(
+                        rel,
+                        format!("Unreadable surface file (permission denied: {e})"),
+                    );
+                }
+                Err(e) => {
+                    return Err(AseptError::Io(format!("read {}: {e}", full.display())));
+                }
+            },
+        }
+    }
+
+    Ok(SurfaceFiles {
+        files,
+        tracked_paths,
+        scope_only_paths: HashSet::new(),
+        unreadable_paths,
+    })
+}
+
+pub fn discover_fleet_repos(
+    root: &Path,
+    global: &GlobalPolicy,
+) -> Result<Vec<(PathBuf, Policy)>, AseptError> {
+    if !root.is_dir() {
+        return Err(AseptError::Cli(format!(
+            "fleet root is not a directory: {}",
+            root.display()
+        )));
+    }
+    let root_skip_files = global.resolve_for_fleet_root(root)?;
+    let root_ignore = load_ignore_set(root)?;
+    let mut repos = Vec::new();
+    walk_fleet(
+        root,
+        root,
+        global,
+        &root_skip_files,
+        &root_ignore,
+        &mut repos,
+    )?;
+    repos.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(repos)
+}
+
+fn walk_fleet(
+    root: &Path,
+    dir: &Path,
+    global: &GlobalPolicy,
+    root_skip_files: &[String],
+    root_ignore: &GlobSet,
+    out: &mut Vec<(PathBuf, Policy)>,
+) -> Result<(), AseptError> {
+    if dir != root {
+        if let Ok(rel) = dir.strip_prefix(root) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            if root_ignore.is_match(&rel_str) {
+                return Ok(());
+            }
+        }
+        if dir.join(".git").exists() {
+            let has_marker = |markers: &[String]| markers.iter().any(|m| dir.join(m).exists());
+            if has_marker(root_skip_files) {
+                return Ok(());
+            }
+            let repo_policy = global.resolve_for_repo(dir)?;
+            if !has_marker(&repo_policy.skip_if_file) {
+                out.push((dir.to_path_buf(), repo_policy));
+            }
+            return Ok(());
+        }
+    }
+
+    let entries = match fs::read_dir(dir) {
+        Ok(e) => e,
+        Err(e) if dir != root => {
+            eprintln!(
+                "asept: warning [fleet-skip]: skipping unreadable path {}: {e}",
+                dir.display()
+            );
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(AseptError::Io(format!("read dir {}: {e}", dir.display())));
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(ent) => ent,
+            Err(e) => {
+                eprintln!(
+                    "asept: warning [fleet-skip]: skipping unreadable path {}: {e}",
+                    dir.display()
+                );
+                continue;
+            }
+        };
+        let path = entry.path();
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(e) => {
+                eprintln!(
+                    "asept: warning [fleet-skip]: skipping unreadable path {}: {e}",
+                    path.display()
+                );
+                continue;
+            }
+        };
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        if let Some(name_str) = name.to_str()
+            && FLEET_IGNORED_DIRS.contains(&name_str)
+        {
+            continue;
+        }
+        walk_fleet(root, &path, global, root_skip_files, root_ignore, out)?;
+    }
+
+    Ok(())
+}

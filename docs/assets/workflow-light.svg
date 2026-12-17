@@ -1,0 +1,116 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="436" viewBox="0 0 1280 436" role="img" aria-labelledby="title desc">
+<title id="title">Asept day-one workflow and rule triage</title>
+<desc id="desc">Split command ledger showing asept check catching D01 runtime and D04 unpinned action findings while downgrading dev findings under D02, asept seal ratcheting existing debt centrally, expiring waivers failing closed, and the D01 through D04 rule and D02 scope severity reference.</desc>
+<style>.s{font-family:ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif}.m{font-family:ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace}.b{font-weight:700}.sb{font-weight:600}.ink{fill:#0F151B}.txt{fill:#2C3843}.mut{fill:#5E6A76}.teal{fill:#0D9488}.amb{fill:#B45309}</style>
+<rect x="1" y="1" width="1278" height="434" rx="22" fill="#FAFBFD" stroke="#D3DAE1" stroke-width="1.5"/>
+<line x1="1" y1="48" x2="1279" y2="48" stroke="#E2E8F0" stroke-width="1"/>
+<line x1="760" y1="48" x2="760" y2="435" stroke="#E2E8F0" stroke-width="1"/>
+<circle cx="34" cy="24" r="4.5" fill="#0D9488"/>
+<text x="50" y="28.5" class="m sb ink" font-size="13">asept check .  →  asept seal .</text>
+<text x="1248" y="28.5" class="m mut" font-size="11.5" letter-spacing="1.5" text-anchor="end">DAY-ONE ADOPTION · ZERO REPO CLUTTER</text>
+
+<text x="32" y="76" class="m b teal" font-size="11.5">01</text>
+<text x="56" y="76" class="m sb ink" font-size="14">$ asept check .</text>
+<rect x="664" y="59" width="68" height="22" rx="11" fill="#D97706" fill-opacity="0.12" stroke="#D97706" stroke-opacity="0.40"/>
+<text x="698" y="74" class="m sb amb" font-size="11.5" text-anchor="middle">exit 1</text>
+
+<circle cx="38" cy="103" r="3.5" fill="#D97706"/>
+<text x="52" y="107" class="m sb amb" font-size="12.5">blocking</text>
+<text x="132" y="107" class="m b ink" font-size="12.5">D01</text>
+<text x="172" y="107" class="m amb" font-size="12.5">high</text>
+<text x="220" y="107" class="m ink" font-size="12.5">serde_yaml@0.8.26 (runtime)</text>
+<text x="732" y="107" class="m mut" font-size="12" text-anchor="end">RUSTSEC-2024-0320</text>
+<line x1="32" y1="118" x2="732" y2="118" stroke="#E8EDF3" stroke-width="1"/>
+
+<circle cx="38" cy="134" r="3.5" fill="#D97706"/>
+<text x="52" y="138" class="m sb amb" font-size="12.5">blocking</text>
+<text x="132" y="138" class="m b ink" font-size="12.5">D04</text>
+<text x="172" y="138" class="m amb" font-size="12.5">high</text>
+<text x="220" y="138" class="m ink" font-size="12.5">actions/checkout@v4 (ci)</text>
+<text x="732" y="138" class="m mut" font-size="12" text-anchor="end">unpinned-action</text>
+<line x1="32" y1="149" x2="732" y2="149" stroke="#E8EDF3" stroke-width="1"/>
+
+<circle cx="38" cy="165" r="3.5" fill="#64748B"/>
+<text x="52" y="169" class="m mut" font-size="12.5">observe</text>
+<text x="132" y="169" class="m txt" font-size="12.5">D01</text>
+<text x="172" y="169" class="m mut" font-size="12.5">med</text>
+<text x="220" y="169" class="m txt" font-size="12.5">vitest@1.6.0 (dev)</text>
+<text x="732" y="169" class="m mut" font-size="12" text-anchor="end">D02 −1 tier</text>
+
+<line x1="32" y1="190" x2="732" y2="190" stroke="#D3DAE1" stroke-width="1"/>
+
+<text x="32" y="218" class="m b teal" font-size="11.5">02</text>
+<text x="56" y="218" class="m sb ink" font-size="14">$ asept seal . &amp;&amp; asept check .</text>
+<rect x="664" y="201" width="68" height="22" rx="11" fill="#0D9488" fill-opacity="0.12" stroke="#0D9488" stroke-opacity="0.40"/>
+<text x="698" y="216" class="m sb teal" font-size="11.5" text-anchor="middle">exit 0</text>
+<text x="32" y="246" class="m mut" font-size="12.5">sealed 2 finding(s) → ~/.local/state/asept/ratchet.json</text>
+<circle cx="38" cy="272" r="3.5" fill="#0D9488"/>
+<text x="52" y="276" class="m sb teal" font-size="12.5">ratcheted</text>
+<text x="142" y="276" class="s txt" font-size="13">serde_yaml &amp; actions/checkout frozen</text>
+<text x="732" y="276" class="m mut" font-size="12" text-anchor="end">new regressions exit 1</text>
+
+<line x1="32" y1="296" x2="732" y2="296" stroke="#D3DAE1" stroke-width="1"/>
+
+<text x="32" y="324" class="m b teal" font-size="11.5">03</text>
+<text x="56" y="324" class="s sb ink" font-size="14.5">Pin SHA &amp; re-seal, or set expiring [[waive]]</text>
+<text x="732" y="324" class="m mut" font-size="11" letter-spacing="1.2" text-anchor="end">MONOTONIC · FAIL-CLOSED</text>
+
+<circle cx="38" cy="350" r="3.5" fill="#0D9488"/>
+<text x="52" y="354" class="m sb teal" font-size="12.5">resolved</text>
+<text x="132" y="354" class="s txt" font-size="13">actions/checkout pinned to 40-hex SHA</text>
+<text x="732" y="354" class="m mut" font-size="12" text-anchor="end">dropped automatically</text>
+<line x1="32" y1="365" x2="732" y2="365" stroke="#E8EDF3" stroke-width="1"/>
+
+<circle cx="38" cy="381" r="3.5" fill="#0D9488"/>
+<text x="52" y="385" class="m sb teal" font-size="12.5">waived</text>
+<text x="132" y="385" class="m ink" font-size="12.5">expires = "2027-03-31"</text>
+<text x="732" y="385" class="m mut" font-size="12" text-anchor="end">active → exit 0</text>
+<line x1="32" y1="396" x2="732" y2="396" stroke="#E8EDF3" stroke-width="1"/>
+
+<circle cx="38" cy="412" r="3.5" fill="#D97706"/>
+<text x="52" y="416" class="m sb amb" font-size="12.5">expired</text>
+<text x="132" y="416" class="s txt" font-size="13">past UTC expiry date</text>
+<text x="732" y="416" class="m sb amb" font-size="12" text-anchor="end">always blocks → exit 1</text>
+
+<text x="792" y="76" class="m b teal" font-size="11.5" letter-spacing="1.6">LIVE RULES</text>
+<text x="792" y="108" class="m b ink" font-size="13">D01</text>
+<text x="838" y="108" class="s sb ink" font-size="13.5">OSV Advisories</text>
+<text x="1248" y="108" class="m mut" font-size="11.5" text-anchor="end">keyless batch + 2L cache</text>
+<line x1="792" y1="121" x2="1248" y2="121" stroke="#E8EDF3" stroke-width="1"/>
+
+<text x="792" y="143" class="m b ink" font-size="13">D02</text>
+<text x="838" y="143" class="s sb ink" font-size="13.5">Scope Triage</text>
+<text x="1248" y="143" class="m mut" font-size="11.5" text-anchor="end">dev / build −1 tier</text>
+<line x1="792" y1="156" x2="1248" y2="156" stroke="#E8EDF3" stroke-width="1"/>
+
+<text x="792" y="178" class="m b ink" font-size="13">D03</text>
+<text x="838" y="178" class="s sb ink" font-size="13.5">Lockfile Honesty</text>
+<text x="1248" y="178" class="m mut" font-size="11.5" text-anchor="end">unlocked · unpinned · invalid</text>
+<line x1="792" y1="191" x2="1248" y2="191" stroke="#E8EDF3" stroke-width="1"/>
+
+<text x="792" y="213" class="m b ink" font-size="13">D04</text>
+<text x="838" y="213" class="s sb ink" font-size="13.5">Source &amp; SHA</text>
+<text x="1248" y="213" class="m mut" font-size="11.5" text-anchor="end">git/URL · 40-hex actions</text>
+
+<line x1="792" y1="236" x2="1248" y2="236" stroke="#D3DAE1" stroke-width="1"/>
+
+<text x="792" y="264" class="m b teal" font-size="11.5" letter-spacing="1.6">D02 SEVERITY TRIAGE</text>
+<text x="792" y="294" class="m sb ink" font-size="12.5">runtime / ci</text>
+<circle cx="924" cy="290" r="3.5" fill="#D97706"/>
+<text x="936" y="294" class="m amb" font-size="12">crit · high · med</text>
+<circle cx="1152" cy="290" r="3.5" fill="#64748B"/>
+<text x="1164" y="294" class="m mut" font-size="12">low</text>
+<line x1="792" y1="308" x2="1248" y2="308" stroke="#E8EDF3" stroke-width="1"/>
+
+<text x="792" y="330" class="m sb ink" font-size="12.5">dev / build</text>
+<circle cx="924" cy="326" r="3.5" fill="#D97706"/>
+<text x="936" y="330" class="m amb" font-size="12">crit → high</text>
+<circle cx="1152" cy="326" r="3.5" fill="#64748B"/>
+<text x="1164" y="330" class="m mut" font-size="12">high → med</text>
+
+<text x="792" y="356" class="m mut" font-size="11">amber = blocking (exit 1)  ·  slate = observe (exit 0)</text>
+
+<line x1="792" y1="376" x2="1248" y2="376" stroke="#D3DAE1" stroke-width="1"/>
+<text x="792" y="408" class="m mut" font-size="11" letter-spacing="1.4">EXIT CODES</text>
+<text x="1248" y="408" class="m sb ink" font-size="12.5" text-anchor="end">0 clean · 1 blocking · 2 error</text>
+</svg>

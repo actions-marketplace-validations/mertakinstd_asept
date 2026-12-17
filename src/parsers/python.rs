@@ -1,0 +1,936 @@
+use crate::ir::{Dependency, Ecosystem, LocalFinding, RuleId, Scope, Severity};
+use crate::parsers::common::{
+    ParsedSurface, has_any_sibling_or_ancestor_file, has_sibling_file, push_unlocked_d03,
+    push_unparseable_d03,
+};
+use serde::Deserialize;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::Path;
+
+const PIPFILE_VCS_KEYS: &[&str] = &["git", "hg", "svn", "bzr", "uri"];
+
+fn is_canonical_pypi_url(url: &str) -> bool {
+    url.trim().to_ascii_lowercase().trim_end_matches('/') == "https://pypi.org/simple"
+}
+
+#[derive(Debug, Deserialize)]
+struct UvLock {
+    version: Option<toml::Value>,
+    #[serde(default)]
+    package: Vec<UvPackage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UvPackage {
+    name: String,
+    version: Option<String>,
+    source: Option<toml::Value>,
+    #[serde(default)]
+    dependencies: Vec<UvDepRef>,
+    #[serde(default, rename = "dev-dependencies")]
+    dev_dependencies: HashMap<String, Vec<UvDepRef>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UvDepRef {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PoetryLock {
+    metadata: Option<toml::Value>,
+    #[serde(default)]
+    package: Vec<PoetryPackage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PoetryPackage {
+    name: String,
+    version: Option<String>,
+    #[serde(default)]
+    groups: Vec<String>,
+    category: Option<String>,
+    source: Option<PoetrySource>,
+}
+
+#[derive(Debug, Deserialize)]
+struct PoetrySource {
+    #[serde(rename = "type")]
+    source_type: Option<String>,
+    url: Option<String>,
+}
+
+pub fn parse(
+    files: &BTreeMap<String, String>,
+    tracked_paths: &HashSet<String>,
+    out: &mut ParsedSurface,
+) {
+    let mut d04_seen: HashSet<(String, Scope)> = HashSet::new();
+
+    // Pass 1: lockfiles first so Pipfile.lock D04 findings deduplicate against Pipfile.
+    for (path, content) in files {
+        match Path::new(path).file_name().and_then(|s| s.to_str()) {
+            Some("uv.lock") => parse_uv_lock(path, content, out),
+            Some("poetry.lock") => parse_poetry_lock(path, content, out),
+            Some("Pipfile.lock") => parse_pipfile_lock(path, content, &mut d04_seen, out),
+            _ => {}
+        }
+    }
+
+    // Pass 2: manifests and requirements files.
+    for (path, content) in files {
+        let Some(fname) = Path::new(path).file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if fname == "pyproject.toml" {
+            parse_pyproject(path, content, files, tracked_paths, out);
+        } else if fname == "Pipfile" {
+            parse_pipfile(path, content, files, tracked_paths, &mut d04_seen, out);
+        } else if fname.starts_with("requirements") && fname.ends_with(".txt") {
+            parse_requirements(path, fname, content, out);
+        }
+    }
+}
+
+fn is_local_uv_source(source: Option<&toml::Value>) -> bool {
+    let Some(tbl) = source.and_then(|v| v.as_table()) else {
+        return false;
+    };
+    tbl.contains_key("editable") || tbl.contains_key("virtual") || tbl.contains_key("directory")
+}
+
+fn parse_uv_lock(path: &str, content: &str, out: &mut ParsedSurface) {
+    let lock = match toml::from_str::<UvLock>(content) {
+        Ok(lock) => lock,
+        Err(e) => {
+            push_unparseable_d03(
+                out,
+                Ecosystem::PyPi,
+                path,
+                format!("Failed to parse uv.lock ({path}): {e}"),
+            );
+            return;
+        }
+    };
+    if lock.version.is_none() && lock.package.is_empty() {
+        push_unparseable_d03(
+            out,
+            Ecosystem::PyPi,
+            path,
+            format!("Empty or malformed uv.lock ({path})"),
+        );
+        return;
+    }
+
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, pkg) in lock.package.iter().enumerate() {
+        by_name.entry(pkg.name.as_str()).or_default().push(idx);
+    }
+
+    let mut runtime_seeds = HashSet::new();
+    let mut dev_seeds = HashSet::new();
+    for pkg in &lock.package {
+        if is_local_uv_source(pkg.source.as_ref()) {
+            for dep in &pkg.dependencies {
+                runtime_seeds.insert(dep.name.clone());
+            }
+            for group in pkg.dev_dependencies.values() {
+                for dep in group {
+                    dev_seeds.insert(dep.name.clone());
+                }
+            }
+        }
+    }
+
+    let mut scopes: HashMap<usize, Scope> = HashMap::new();
+    for (seeds, scope) in [(&runtime_seeds, Scope::Runtime), (&dev_seeds, Scope::Dev)] {
+        let mut queue = VecDeque::new();
+        let mut enqueue = |name: &str, queue: &mut VecDeque<usize>| {
+            if let Some(indices) = by_name.get(name) {
+                for &idx in indices {
+                    if !scopes.contains_key(&idx)
+                        || (scope == Scope::Runtime && scopes[&idx] != Scope::Runtime)
+                    {
+                        scopes.insert(idx, scope);
+                        queue.push_back(idx);
+                    }
+                }
+            }
+        };
+        for name in seeds {
+            enqueue(name, &mut queue);
+        }
+        while let Some(curr) = queue.pop_front() {
+            for dep in &lock.package[curr].dependencies {
+                enqueue(&dep.name, &mut queue);
+            }
+        }
+    }
+
+    for (idx, pkg) in lock.package.iter().enumerate() {
+        if is_local_uv_source(pkg.source.as_ref()) {
+            continue;
+        }
+        let Some(version) = pkg.version.clone() else {
+            continue;
+        };
+        let scope = scopes.get(&idx).copied().unwrap_or(Scope::Runtime);
+        let is_non_standard = pkg
+            .source
+            .as_ref()
+            .and_then(|v| v.as_table())
+            .is_some_and(|tbl| {
+                tbl.contains_key("git")
+                    || tbl.contains_key("url")
+                    || tbl
+                        .get("registry")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|reg| !is_canonical_pypi_url(reg))
+            });
+
+        if is_non_standard {
+            push_d04(
+                out,
+                pkg.name.clone(),
+                Some(version.clone()),
+                scope,
+                path,
+                format!("Non-standard Python source in {path} for {}", pkg.name),
+            );
+        }
+
+        out.deps.push(Dependency {
+            ecosystem: Ecosystem::PyPi,
+            name: pkg.name.clone(),
+            version: Some(version),
+            commit: None,
+            scope,
+            manifest_path: path.to_string(),
+        });
+    }
+}
+
+fn parse_poetry_lock(path: &str, content: &str, out: &mut ParsedSurface) {
+    let lock = match toml::from_str::<PoetryLock>(content) {
+        Ok(lock) => lock,
+        Err(e) => {
+            push_unparseable_d03(
+                out,
+                Ecosystem::PyPi,
+                path,
+                format!("Failed to parse poetry.lock ({path}): {e}"),
+            );
+            return;
+        }
+    };
+    if lock.metadata.is_none() && lock.package.is_empty() {
+        push_unparseable_d03(
+            out,
+            Ecosystem::PyPi,
+            path,
+            format!("Empty or malformed poetry.lock ({path})"),
+        );
+        return;
+    }
+
+    for pkg in lock.package {
+        let scope = if !pkg.groups.is_empty() {
+            if pkg.groups.iter().any(|g| g == "main") {
+                Scope::Runtime
+            } else {
+                Scope::Dev
+            }
+        } else if pkg.category.as_deref() == Some("dev") {
+            Scope::Dev
+        } else {
+            Scope::Runtime
+        };
+
+        let source_type = pkg.source.as_ref().and_then(|s| s.source_type.as_deref());
+        let source_url = pkg.source.as_ref().and_then(|s| s.url.as_deref());
+
+        if matches!(source_type, Some("directory" | "file")) {
+            continue;
+        }
+
+        let is_non_standard = match pkg.source.as_ref() {
+            None => false,
+            Some(_) => match source_type {
+                Some("legacy") => source_url.is_none_or(|u| !is_canonical_pypi_url(u)),
+                Some("pypi") => source_url.is_some_and(|u| !is_canonical_pypi_url(u)),
+                _ => true,
+            },
+        };
+
+        if is_non_standard {
+            push_d04(
+                out,
+                pkg.name.clone(),
+                pkg.version.clone(),
+                scope,
+                path,
+                format!(
+                    "Non-standard Poetry source ({}) in {path} for {}",
+                    source_url.or(source_type).unwrap_or("unknown"),
+                    pkg.name
+                ),
+            );
+        }
+
+        if let Some(version) = pkg.version.filter(|v| !v.trim().is_empty()) {
+            out.deps.push(Dependency {
+                ecosystem: Ecosystem::PyPi,
+                name: pkg.name,
+                version: Some(version),
+                commit: None,
+                scope,
+                manifest_path: path.to_string(),
+            });
+        }
+    }
+}
+
+enum PipfileEntryKind<'a> {
+    LocalSkip,
+    External { non_std_source: Option<&'a str> },
+}
+
+fn classify_pipfile_entry<'a>(
+    vcs_url: Option<&'a str>,
+    file_val: Option<&'a str>,
+    has_path: bool,
+    index: Option<&'a str>,
+    sources: &'a BTreeMap<String, String>,
+) -> PipfileEntryKind<'a> {
+    let remote_file = file_val.filter(|u| is_remote_py_file_url(u));
+    let is_local_file = file_val.is_some() && remote_file.is_none();
+    if vcs_url.is_none() && remote_file.is_none() && (has_path || is_local_file) {
+        return PipfileEntryKind::LocalSkip;
+    }
+    let non_std_index = match index {
+        Some(idx) => match sources.get(idx) {
+            Some(url) if !is_canonical_pypi_url(url) => Some(url.as_str()),
+            Some(_) => None,
+            None if !idx.eq_ignore_ascii_case("pypi") => Some(idx),
+            None => None,
+        },
+        None => {
+            if !sources.is_empty() && !sources.values().any(|u| is_canonical_pypi_url(u)) {
+                sources.values().next().map(String::as_str)
+            } else {
+                None
+            }
+        }
+    };
+    PipfileEntryKind::External {
+        non_std_source: vcs_url.or(remote_file).or(non_std_index),
+    }
+}
+
+fn parse_pipfile_lock(
+    path: &str,
+    content: &str,
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+) {
+    let doc = match serde_json::from_str::<serde_json::Value>(content) {
+        Ok(doc) => doc,
+        Err(e) => {
+            push_unparseable_d03(
+                out,
+                Ecosystem::PyPi,
+                path,
+                format!("Failed to parse Pipfile.lock ({path}): {e}"),
+            );
+            return;
+        }
+    };
+    let Some(obj) = doc.as_object() else {
+        push_unparseable_d03(
+            out,
+            Ecosystem::PyPi,
+            path,
+            format!("Malformed Pipfile.lock ({path}): expected JSON object"),
+        );
+        return;
+    };
+    if (!obj.contains_key("_meta") && !obj.contains_key("default") && !obj.contains_key("develop"))
+        || obj.get("default").is_some_and(|v| !v.is_object())
+        || obj.get("develop").is_some_and(|v| !v.is_object())
+    {
+        push_unparseable_d03(
+            out,
+            Ecosystem::PyPi,
+            path,
+            format!("Malformed Pipfile.lock ({path}): invalid or missing lockfile sections"),
+        );
+        return;
+    }
+
+    let mut sources: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(arr) = doc
+        .get("_meta")
+        .and_then(|m| m.get("sources"))
+        .and_then(|s| s.as_array())
+    {
+        for src in arr {
+            if let (Some(name), Some(url)) = (
+                src.get("name").and_then(|v| v.as_str()),
+                src.get("url").and_then(|v| v.as_str()),
+            ) {
+                sources.insert(name.to_string(), url.to_string());
+            }
+        }
+    }
+
+    let mut default_seen: HashSet<String> = HashSet::new();
+
+    for (section_key, scope) in [("default", Scope::Runtime), ("develop", Scope::Dev)] {
+        let Some(section) = doc.get(section_key).and_then(|v| v.as_object()) else {
+            continue;
+        };
+        for (name, val) in section {
+            let Some(entry) = val.as_object() else {
+                continue;
+            };
+            let lower_name = name.to_ascii_lowercase();
+            if scope == Scope::Dev && default_seen.contains(&lower_name) {
+                continue;
+            }
+
+            let vcs_url = PIPFILE_VCS_KEYS
+                .iter()
+                .find_map(|k| entry.get(*k).and_then(|v| v.as_str()));
+            let file_val = entry.get("file").and_then(|v| v.as_str());
+            let has_path = entry.contains_key("path");
+            let index = entry.get("index").and_then(|v| v.as_str());
+
+            let PipfileEntryKind::External { non_std_source } =
+                classify_pipfile_entry(vcs_url, file_val, has_path, index, &sources)
+            else {
+                continue;
+            };
+
+            if scope == Scope::Runtime {
+                default_seen.insert(lower_name.clone());
+            }
+
+            let concrete_ver = entry
+                .get("version")
+                .and_then(|v| v.as_str())
+                .and_then(strip_pipfile_exact_version);
+
+            if let Some(src_desc) = non_std_source
+                && d04_seen.insert((lower_name, scope))
+            {
+                push_d04(
+                    out,
+                    name.clone(),
+                    concrete_ver.clone(),
+                    scope,
+                    path,
+                    format!("Non-standard Pipfile.lock source ({src_desc}) in {path} for {name}"),
+                );
+            }
+
+            if let Some(version) = concrete_ver {
+                out.deps.push(Dependency {
+                    ecosystem: Ecosystem::PyPi,
+                    name: name.clone(),
+                    version: Some(version),
+                    commit: None,
+                    scope,
+                    manifest_path: path.to_string(),
+                });
+            }
+        }
+    }
+}
+
+fn parse_pipfile(
+    path: &str,
+    content: &str,
+    files: &BTreeMap<String, String>,
+    tracked_paths: &HashSet<String>,
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+) {
+    let doc = match toml::from_str::<toml::Value>(content) {
+        Ok(doc) => doc,
+        Err(e) => {
+            push_unparseable_d03(
+                out,
+                Ecosystem::PyPi,
+                path,
+                format!("Failed to parse Pipfile ({path}): {e}"),
+            );
+            return;
+        }
+    };
+
+    let mut sources: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(arr) = doc.get("source").and_then(|s| s.as_array()) {
+        for src in arr {
+            if let (Some(name), Some(url)) = (
+                src.get("name").and_then(|v| v.as_str()),
+                src.get("url").and_then(|v| v.as_str()),
+            ) {
+                sources.insert(name.to_string(), url.to_string());
+            }
+        }
+    }
+
+    let mut has_external_deps = false;
+    for (section_key, scope) in [("packages", Scope::Runtime), ("dev-packages", Scope::Dev)] {
+        let Some(table) = doc.get(section_key).and_then(|v| v.as_table()) else {
+            continue;
+        };
+        for (name, val) in table {
+            let (vcs_url, file_val, has_path, index) = if let Some(entry) = val.as_table() {
+                (
+                    PIPFILE_VCS_KEYS
+                        .iter()
+                        .find_map(|k| entry.get(*k).and_then(|v| v.as_str())),
+                    entry.get("file").and_then(|v| v.as_str()),
+                    entry.contains_key("path"),
+                    entry.get("index").and_then(|v| v.as_str()),
+                )
+            } else {
+                (None, None, false, None)
+            };
+
+            let PipfileEntryKind::External { non_std_source } =
+                classify_pipfile_entry(vcs_url, file_val, has_path, index, &sources)
+            else {
+                continue;
+            };
+
+            has_external_deps = true;
+            if let Some(src_desc) = non_std_source
+                && d04_seen.insert((name.to_ascii_lowercase(), scope))
+            {
+                push_d04(
+                    out,
+                    name.clone(),
+                    None,
+                    scope,
+                    path,
+                    format!("Non-standard Pipfile source ({src_desc}) in {path} for {name}"),
+                );
+            }
+        }
+    }
+
+    if has_external_deps && !has_sibling_file(path, "Pipfile.lock", files, tracked_paths) {
+        push_unlocked_d03(
+            out,
+            Ecosystem::PyPi,
+            path.to_string(),
+            path,
+            format!("Pipfile ({path}) declares dependencies without a Pipfile.lock"),
+        );
+    }
+}
+
+fn is_remote_py_file_url(url: &str) -> bool {
+    let u = url.trim().to_ascii_lowercase();
+    u.starts_with("git+")
+        || u.starts_with("hg+")
+        || u.starts_with("svn+")
+        || u.starts_with("bzr+")
+        || (u.contains("://") && !u.starts_with("file://"))
+}
+
+fn strip_pipfile_exact_version(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let ver = trimmed
+        .strip_prefix("===")
+        .or_else(|| trimmed.strip_prefix("=="))
+        .unwrap_or(trimmed)
+        .trim();
+    if ver.is_empty() || ver.contains('*') || ver.contains([',', '<', '>', '!', '~']) {
+        return None;
+    }
+    Some(ver.to_string())
+}
+
+fn has_poetry_deps(doc: &toml::Value) -> bool {
+    let Some(poetry) = doc.get("tool").and_then(|t| t.get("poetry")) else {
+        return false;
+    };
+    let has_main = poetry
+        .get("dependencies")
+        .and_then(|v| v.as_table())
+        .is_some_and(|t| t.keys().any(|k| !k.eq_ignore_ascii_case("python")));
+    let has_legacy_dev = poetry
+        .get("dev-dependencies")
+        .and_then(|v| v.as_table())
+        .is_some_and(|t| !t.is_empty());
+    let has_groups = poetry
+        .get("group")
+        .and_then(|v| v.as_table())
+        .is_some_and(|groups| {
+            groups.values().any(|grp| {
+                grp.get("dependencies")
+                    .and_then(|d| d.as_table())
+                    .is_some_and(|t| !t.is_empty())
+            })
+        });
+    has_main || has_legacy_dev || has_groups
+}
+
+fn parse_pyproject(
+    path: &str,
+    content: &str,
+    files: &BTreeMap<String, String>,
+    tracked_paths: &HashSet<String>,
+    out: &mut ParsedSurface,
+) {
+    let doc = match toml::from_str::<toml::Value>(content) {
+        Ok(doc) => doc,
+        Err(e) => {
+            push_unparseable_d03(
+                out,
+                Ecosystem::PyPi,
+                path,
+                format!("Failed to parse pyproject.toml ({path}): {e}"),
+            );
+            return;
+        }
+    };
+
+    let has_project_deps = doc
+        .get("project")
+        .and_then(|p| p.get("dependencies"))
+        .and_then(|d| d.as_array())
+        .is_some_and(|a| !a.is_empty());
+    let has_optional_deps = has_nonempty_array_table(
+        doc.get("project")
+            .and_then(|p| p.get("optional-dependencies")),
+    );
+    let has_dep_groups = has_nonempty_array_table(doc.get("dependency-groups"));
+    let has_poetry = has_poetry_deps(&doc);
+
+    if (has_project_deps || has_optional_deps || has_dep_groups || has_poetry)
+        && !has_any_sibling_or_ancestor_file(
+            path,
+            &["uv.lock", "poetry.lock"],
+            files,
+            tracked_paths,
+        )
+    {
+        let pkg_name = doc
+            .get("project")
+            .and_then(|p| p.get("name"))
+            .and_then(|n| n.as_str())
+            .or_else(|| {
+                doc.get("tool")
+                    .and_then(|t| t.get("poetry"))
+                    .and_then(|p| p.get("name"))
+                    .and_then(|n| n.as_str())
+            })
+            .unwrap_or(path)
+            .to_string();
+        push_unlocked_d03(
+            out,
+            Ecosystem::PyPi,
+            pkg_name,
+            path,
+            format!(
+                "pyproject.toml ({path}) declares dependencies without a uv.lock or poetry.lock"
+            ),
+        );
+    }
+}
+
+fn has_nonempty_array_table(val: Option<&toml::Value>) -> bool {
+    val.and_then(|d| d.as_table()).is_some_and(|t| {
+        t.values()
+            .any(|v| v.as_array().is_some_and(|a| !a.is_empty()))
+    })
+}
+
+fn push_d04(
+    out: &mut ParsedSurface,
+    package: String,
+    version: Option<String>,
+    scope: Scope,
+    manifest_path: &str,
+    summary: String,
+) {
+    out.local_findings.push(LocalFinding {
+        rule: RuleId::D04,
+        ecosystem: Ecosystem::PyPi,
+        package,
+        version,
+        scope,
+        manifest_path: manifest_path.to_string(),
+        advisory: "non-standard-source".to_string(),
+        severity: Severity::High,
+        summary,
+    });
+}
+
+fn join_logical_lines(content: &str) -> Vec<String> {
+    let mut logical = Vec::new();
+    let mut current = String::new();
+    for raw_line in content.lines() {
+        let trimmed_end = raw_line.trim_end();
+        if let Some(without_slash) = trimmed_end.strip_suffix('\\') {
+            current.push_str(without_slash);
+            current.push(' ');
+        } else {
+            current.push_str(raw_line);
+            logical.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        logical.push(current);
+    }
+    logical
+}
+
+fn parse_requirements(path: &str, fname: &str, content: &str, out: &mut ParsedSurface) {
+    let scope = if fname.to_ascii_lowercase().contains("dev") {
+        Scope::Dev
+    } else {
+        Scope::Runtime
+    };
+
+    for logical_line in join_logical_lines(content) {
+        let line = logical_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        // Handle pip source/index/editable option lines (including multi-flag and attached short flags).
+        if line.starts_with('-') {
+            inspect_pip_option_line(path, line, scope, out);
+            continue;
+        }
+
+        let without_opts = strip_trailing_pip_options(line);
+        let spec = without_opts.split(';').next().unwrap_or("").trim();
+        if spec.is_empty() {
+            continue;
+        }
+
+        if is_non_standard_py_url(spec) {
+            push_d04(
+                out,
+                extract_url_pkg_name(spec),
+                None,
+                scope,
+                path,
+                format!("Non-standard Python requirement in {path}: {spec}"),
+            );
+            continue;
+        }
+
+        if let Some((raw_name, raw_ver)) = split_exact_pin(spec) {
+            let name = strip_extras(raw_name).trim();
+            let ver = raw_ver.split_whitespace().next().unwrap_or("").trim();
+            if !name.is_empty() && !ver.is_empty() && !ver.contains('*') {
+                out.deps.push(Dependency {
+                    ecosystem: Ecosystem::PyPi,
+                    name: name.to_string(),
+                    version: Some(ver.to_string()),
+                    commit: None,
+                    scope,
+                    manifest_path: path.to_string(),
+                });
+                continue;
+            }
+        }
+
+        // Unpinned requirement specifier -> D03 unpinned-spec with zero network calls.
+        let pkg_name = extract_unpinned_name(spec);
+        out.local_findings.push(LocalFinding {
+            rule: RuleId::D03,
+            ecosystem: Ecosystem::PyPi,
+            package: pkg_name,
+            version: None,
+            scope,
+            manifest_path: path.to_string(),
+            advisory: "unpinned-spec".to_string(),
+            severity: Severity::High,
+            summary: format!("Unpinned Python requirement in {path}: {spec}"),
+        });
+    }
+}
+
+fn tokenize_pip_options(line: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+
+    for ch in line.chars() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+        } else if ch.is_whitespace() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+fn take_flag_value<'a>(
+    tokens: &'a [String],
+    idx: &mut usize,
+    long_flags: &[&str],
+    short_flag: &str,
+) -> Option<&'a str> {
+    let tok = tokens[*idx].as_str();
+    for &lf in long_flags {
+        if let Some(rest) = tok.strip_prefix(lf) {
+            if let Some(val) = rest.strip_prefix('=') {
+                let v = val.trim();
+                return (!v.is_empty()).then_some(v);
+            }
+            if rest.is_empty()
+                && let Some(next) = tokens.get(*idx + 1)
+            {
+                *idx += 1;
+                let v = next.trim();
+                return (!v.is_empty()).then_some(v);
+            }
+        }
+    }
+    if let Some(rest) = tok.strip_prefix(short_flag) {
+        if rest.is_empty() {
+            if let Some(next) = tokens.get(*idx + 1) {
+                *idx += 1;
+                let v = next.trim();
+                return (!v.is_empty()).then_some(v);
+            }
+        } else {
+            let v = rest.strip_prefix('=').unwrap_or(rest).trim();
+            return (!v.is_empty()).then_some(v);
+        }
+    }
+    None
+}
+
+fn inspect_pip_option_line(path: &str, line: &str, scope: Scope, out: &mut ParsedSurface) {
+    let tokens = tokenize_pip_options(line);
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let Some(url) =
+            take_flag_value(&tokens, &mut i, &["--extra-index-url", "--index-url"], "-i")
+        {
+            if !is_canonical_pypi_url(url) {
+                push_d04(
+                    out,
+                    url.to_string(),
+                    None,
+                    scope,
+                    path,
+                    format!("Non-standard Python index URL in {path}: {url}"),
+                );
+            }
+        } else if let Some(target) = take_flag_value(&tokens, &mut i, &["--find-links"], "-f") {
+            if is_remote_py_file_url(target) {
+                push_d04(
+                    out,
+                    target.to_string(),
+                    None,
+                    scope,
+                    path,
+                    format!("Non-standard Python find-links URL in {path}: {target}"),
+                );
+            }
+        } else if let Some(target) = take_flag_value(&tokens, &mut i, &["--editable"], "-e")
+            && is_non_standard_py_url(target)
+        {
+            push_d04(
+                out,
+                extract_url_pkg_name(target),
+                None,
+                scope,
+                path,
+                format!("Non-standard editable Python requirement in {path}: {line}"),
+            );
+        }
+        i += 1;
+    }
+}
+
+fn strip_trailing_pip_options(line: &str) -> &str {
+    let mut end = line.len();
+    for flag in [
+        " --hash",
+        " --global-option",
+        " --install-option",
+        " --config-settings",
+    ] {
+        if let Some(idx) = line[..end].find(flag) {
+            end = idx;
+        }
+    }
+    line[..end].trim()
+}
+
+fn is_non_standard_py_url(spec: &str) -> bool {
+    if spec.contains("git+") || spec.starts_with("http://") || spec.starts_with("https://") {
+        return true;
+    }
+    if let Some((_, rhs)) = spec.split_once('@') {
+        let rhs_trimmed = rhs.trim();
+        return rhs_trimmed.starts_with("http://")
+            || rhs_trimmed.starts_with("https://")
+            || rhs_trimmed.starts_with("git+")
+            || rhs_trimmed.starts_with("ssh://");
+    }
+    false
+}
+
+fn extract_url_pkg_name(spec: &str) -> String {
+    if let Some((lhs, _)) = spec.split_once('@') {
+        let name = strip_extras(lhs).trim();
+        if !name.is_empty() && !name.contains("://") && !name.starts_with("git+") {
+            return name.to_string();
+        }
+    }
+    spec.to_string()
+}
+
+fn split_exact_pin(spec: &str) -> Option<(&str, &str)> {
+    let (lhs, rhs) = spec.split_once("===").or_else(|| spec.split_once("=="))?;
+    if lhs.contains(['<', '>', '!', '~', '=', ',']) {
+        return None;
+    }
+    if rhs.contains([',', '<', '>', '!', '~', '=']) {
+        return None;
+    }
+    Some((lhs, rhs))
+}
+
+fn strip_extras(name: &str) -> &str {
+    name.split('[').next().unwrap_or(name)
+}
+
+fn extract_unpinned_name(spec: &str) -> String {
+    let trimmed = strip_extras(spec);
+    let end = trimmed
+        .find(['>', '<', '=', '~', '!', ' ', '\t'])
+        .unwrap_or(trimmed.len());
+    let name = trimmed[..end].trim();
+    if name.is_empty() {
+        spec.to_string()
+    } else {
+        name.to_string()
+    }
+}
