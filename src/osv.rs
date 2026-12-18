@@ -313,32 +313,18 @@ fn fetch_batch_and_details(
             }
 
             for ((key, _), res) in chunk.iter().zip(results.iter()) {
+                let (parsed_vrefs, next_token) = parse_querybatch_result(res)?;
                 let vrefs = accumulated.entry(key.clone()).or_default();
-                if let Some(vulns) = res.get("vulns").and_then(|v| v.as_array()) {
-                    for v in vulns {
-                        if let Some(id) = v.get("id").and_then(|s| s.as_str()) {
-                            validate_advisory_id(id)?;
-                            let modified = v
-                                .get("modified")
-                                .and_then(|s| s.as_str())
-                                .unwrap_or("")
-                                .to_string();
-                            let l2_hit = get_or_read_l2(vulns_dir, id, cached_l2)
-                                .is_some_and(|d| osv_modified_matches(&d.modified, &modified));
-                            if !l2_hit {
-                                missing_details.insert(id.to_string(), modified.clone());
-                            }
-                            vrefs.push(Layer1VulnRef {
-                                id: id.to_string(),
-                                modified,
-                            });
-                        }
+                for vref in parsed_vrefs {
+                    let l2_hit = get_or_read_l2(vulns_dir, &vref.id, cached_l2)
+                        .is_some_and(|d| osv_modified_matches(&d.modified, &vref.modified));
+                    if !l2_hit {
+                        missing_details.insert(vref.id.clone(), vref.modified.clone());
                     }
+                    vrefs.push(vref);
                 }
-                if let Some(tok) = res.get("next_page_token").and_then(|t| t.as_str())
-                    && !tok.is_empty()
-                {
-                    next_pending.push((key.clone(), Some(tok.to_string())));
+                if let Some(tok) = next_token {
+                    next_pending.push((key.clone(), Some(tok)));
                 }
             }
         }
@@ -372,6 +358,48 @@ fn fetch_batch_and_details(
         result.insert(key.clone(), collect_l2(&entry, cached_l2));
     }
     Ok(result)
+}
+
+fn parse_querybatch_result(
+    res: &Value,
+) -> Result<(Vec<Layer1VulnRef>, Option<String>), FetchError> {
+    let proto = |msg: &str| FetchError::Protocol(format!("OSV querybatch {msg}"));
+    let res_obj = res
+        .as_object()
+        .ok_or_else(|| proto("result entry is not a JSON object"))?;
+    let mut vrefs = Vec::new();
+    match res_obj.get("vulns") {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(vulns)) => {
+            for v in vulns {
+                let v_obj = v
+                    .as_object()
+                    .ok_or_else(|| proto("vuln entry is not a JSON object"))?;
+                let id = v_obj
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| proto("vuln entry missing string id"))?;
+                validate_advisory_id(id)?;
+                let modified = match v_obj.get("modified") {
+                    None | Some(Value::Null) => String::new(),
+                    Some(Value::String(s)) => s.clone(),
+                    Some(_) => return Err(proto("vuln entry has non-string modified")),
+                };
+                vrefs.push(Layer1VulnRef {
+                    id: id.to_string(),
+                    modified,
+                });
+            }
+        }
+        Some(_) => return Err(proto("result has non-array vulns")),
+    }
+    let next_token = match res_obj.get("next_page_token") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(tok)) if tok.is_empty() => None,
+        Some(Value::String(tok)) => Some(tok.clone()),
+        Some(_) => return Err(proto("result has non-string next_page_token")),
+    };
+    Ok((vrefs, next_token))
 }
 
 fn fetch_missing_details(

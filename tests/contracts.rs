@@ -123,6 +123,7 @@ type PagedBatch = (Vec<(String, String)>, Option<String>);
 struct MockOsvState {
     batch_map: HashMap<String, Vec<(String, String)>>,
     paged_map: HashMap<String, PagedBatch>,
+    raw_querybatch_body: Option<String>,
     vulns: HashMap<String, Value>,
     fail_vulns_500: bool,
     requests: Vec<RecordedRequest>,
@@ -246,6 +247,10 @@ impl MockOsvServer {
         self.state.lock().expect("lock").fail_vulns_500 = fail;
     }
 
+    fn set_raw_querybatch_body(&self, body: Option<&str>) {
+        self.state.lock().expect("lock").raw_querybatch_body = body.map(str::to_owned);
+    }
+
     fn add_paged_vulns(
         &self,
         pkg_key: &str,
@@ -336,7 +341,12 @@ fn handle_conn(
         return;
     }
 
-    let (status, resp_body) = if method == "POST" && path == "/v1/querybatch" {
+    let raw_batch = (method == "POST" && path == "/v1/querybatch")
+        .then(|| state.lock().expect("lock").raw_querybatch_body.clone())
+        .flatten();
+    let (status, resp_body) = if let Some(raw) = raw_batch {
+        ("200 OK", raw)
+    } else if method == "POST" && path == "/v1/querybatch" {
         let parsed: Value = serde_json::from_str(&body).unwrap_or(json!({}));
         let st = state.lock().expect("lock");
         let mut results = Vec::new();
@@ -1469,6 +1479,43 @@ fn osv_l2_before_l1_cvss_v3_v4_and_querybatch_pagination() {
             "Layer 1 must not be persisted when Layer 2 write fails"
         );
     }
+
+    // Malformed OSV querybatch responses must fail closed with exit 2 and write zero Layer 1 cache files.
+    let bad_repo = make_repo(
+        "osv-bad-batch-repo",
+        &[("Cargo.lock", &cargo_lock(&[("bad-batch-crate", "1.0.0")]))],
+    );
+    let bad_repo_str = bad_repo.path().to_str().unwrap();
+    for (label, body) in [
+        ("vulns-not-array", r#"{"results":[{"vulns":"bad"}]}"#),
+        (
+            "vuln-missing-id",
+            r#"{"results":[{"vulns":[{"modified":"2026-01-01T00:00:00Z"}]}]}"#,
+        ),
+        (
+            "non-string-page-token",
+            r#"{"results":[{"vulns":[],"next_page_token":123}]}"#,
+        ),
+    ] {
+        server.set_raw_querybatch_body(Some(body));
+        let bad_cache = TempDir::new(&format!("osv-bad-{label}"));
+        let out_bad = run_asept(
+            &["check", bad_repo_str, "--json"],
+            server.url(),
+            bad_cache.path(),
+        );
+        assert_eq!(
+            out_bad.status.code(),
+            Some(2),
+            "malformed querybatch ({label}) must fail closed with exit 2"
+        );
+        let l1_count = fs::read_dir(bad_cache.path().join("queries")).map_or(0, |d| d.count());
+        assert_eq!(
+            l1_count, 0,
+            "malformed querybatch ({label}) must not persist Layer 1 cache"
+        );
+    }
+    server.set_raw_querybatch_body(None);
 }
 
 // Guards global-to-local policy.toml cascade: global defaults -> matching [[profile]] overrides & additive skip_if_file -> repo .asept.toml override, global skip_if_file in --fleet, and fail-closed exit 2 on invalid config/glob/missing ASEPT_CONFIG.
