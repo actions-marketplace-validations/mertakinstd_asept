@@ -892,6 +892,64 @@ fn go_surface_mod_require_missing_sum_and_url_replace() {
         &check_findings(nosum.path(), &server, &cache, 1),
         "unlocked-manifest",
     );
+
+    // Cross-module remote replace -> BOTH D04 AND OSV D01 on replacement target.
+    server.add_simple_vuln(
+        "Go",
+        "github.com/evil/fork",
+        "v1.2.3",
+        "GO-2026-9901",
+        "HIGH",
+    );
+    let cross_rep = make_repo(
+        "go-cross-replace",
+        &[
+            (
+                "go.mod",
+                "module example.com/cross\nrequire example.com/old v1.0.0\nreplace example.com/old => github.com/evil/fork v1.2.3\n",
+            ),
+            ("go.sum", "github.com/evil/fork v1.2.3 h1:abc=\n"),
+        ],
+    );
+    let cross_f = check_findings(cross_rep.path(), &server, &cache, 1);
+    assert_d04(&cross_f, "example.com/old");
+    assert_d01(&cross_f, "github.com/evil/fork", "runtime", "blocking");
+    assert_no_rule(&cross_f, "D03");
+
+    // Same-module version pin replace -> OSV scans new version with 0 D04 and 0 false D01 on old version.
+    server.add_simple_vuln("Go", "example.com/pinned", "v1.0.0", "GO-2026-9902", "HIGH");
+    server.add_simple_vuln("Go", "example.com/pinned", "v1.0.1", "GO-2026-9903", "HIGH");
+    let pin_rep = make_repo(
+        "go-pin-replace",
+        &[
+            (
+                "go.mod",
+                "module example.com/pin\nrequire example.com/pinned v1.0.0\nreplace example.com/pinned v1.0.0 => example.com/pinned v1.0.1\n",
+            ),
+            ("go.sum", "example.com/pinned v1.0.1 h1:abc=\n"),
+        ],
+    );
+    let pin_f = check_findings(pin_rep.path(), &server, &cache, 1);
+    assert_no_rule(&pin_f, "D04");
+    assert_no_rule(&pin_f, "D03");
+    assert_eq!(
+        find_finding(&pin_f, "D01", "example.com/pinned")["advisory"],
+        "GO-2026-9903"
+    );
+    assert!(!pin_f.iter().any(|f| f["advisory"] == "GO-2026-9902"));
+
+    // Local filesystem replaces (./local, .., .) -> clean.
+    let local_rep = make_repo(
+        "go-local-replace",
+        &[
+            (
+                "go.mod",
+                "module example.com/loc\nrequire example.com/localmod v0.0.0\nreplace (\n\texample.com/localmod => ./local\n\texample.com/parent => ..\n\texample.com/self => .\n)\n",
+            ),
+            ("go.sum", "example.com/localmod v0.0.0 h1:abc=\n"),
+        ],
+    );
+    assert_exit(check_json(local_rep.path(), &server, &cache), 0);
 }
 
 // Guards GitHub Actions parsing: D04 unpinned tag/docker, 40-hex SHA OSV commit query, local ./ skip, run:| block scalars, ${{ }} expressions, and duplicate uses: dedup.
@@ -3947,6 +4005,14 @@ fn parsers_fail_closed_on_malformed_yarn_pnpm_and_go() {
             "go-extra-require-tokens",
             "module example.com/app\n\nrequire this is totally invalid\n",
         ),
+        (
+            "go-escaped-quote-require",
+            "module example.com/app\n\nrequire \"github.com/foo\\x2fbar\" v1.0.0\n",
+        ),
+        (
+            "go-local-replace-with-version",
+            "module example.com/app\n\nreplace example.com/a => ./local v1.0.0\n",
+        ),
     ] {
         assert_unparseable(label, &[("go.mod", content)], "go.mod");
     }
@@ -3977,7 +4043,7 @@ fn parsers_fail_closed_on_malformed_yarn_pnpm_and_go() {
             vec![
                 (
                     "go.mod",
-                    "module example.com/app\n\ngo 1.24\n\nrequire (// direct\n\tgithub.com/pkg/errors v0.9.1// indirect\n)// end\n",
+                    "module example.com/app\n\ngo 1.24\n\nrequire (// direct\n\t`github.com/pkg/errors` v0.9.1// indirect\n)// end\n",
                 ),
                 (
                     "go.sum",

@@ -54,6 +54,7 @@ fn parse_go_mod(
     let mut module_name = path.to_string();
     let mut require_count = 0usize;
     let mut mod_deps: Vec<Dependency> = Vec::new();
+    let mut mod_replaces: Vec<GoReplace> = Vec::new();
     let mut mod_findings: Vec<LocalFinding> = Vec::new();
 
     for raw_line in content.lines() {
@@ -71,7 +72,7 @@ fn parse_go_mod(
                 }
             }
             Block::Replace => {
-                if !parse_replace_entry(entry, path, &mut mod_findings) {
+                if !parse_replace_entry(entry, path, &mut mod_replaces, &mut mod_findings) {
                     has_invalid = true;
                 }
             }
@@ -96,12 +97,11 @@ fn parse_go_mod(
             .strip_prefix("module")
             .filter(|r| r.starts_with(char::is_whitespace))
         {
-            let name = rest.trim().trim_matches('"');
-            if name.is_empty() {
-                has_invalid = true;
-            } else {
+            if let Some(parts) = parse_go_tokens(rest).filter(|p| p.len() == 1) {
                 has_module_directive = true;
-                module_name = name.to_string();
+                module_name = parts[0].to_string();
+            } else {
+                has_invalid = true;
             }
             continue;
         }
@@ -165,6 +165,34 @@ fn parse_go_mod(
     }
 
     if emit_output {
+        let mut applied = vec![false; mod_replaces.len()];
+        for dep in &mut mod_deps {
+            let idx = mod_replaces
+                .iter()
+                .position(|r| r.old_mod == dep.name && r.old_ver == dep.version)
+                .or_else(|| {
+                    mod_replaces
+                        .iter()
+                        .position(|r| r.old_mod == dep.name && r.old_ver.is_none())
+                });
+            if let Some(i) = idx {
+                dep.name = mod_replaces[i].new_mod.clone();
+                dep.version = Some(mod_replaces[i].new_ver.clone());
+                applied[i] = true;
+            }
+        }
+        for (rep, was_applied) in mod_replaces.into_iter().zip(applied) {
+            if !was_applied {
+                mod_deps.push(Dependency {
+                    ecosystem: Ecosystem::Go,
+                    name: rep.new_mod,
+                    version: Some(rep.new_ver),
+                    commit: None,
+                    scope: Scope::Runtime,
+                    manifest_path: path.to_string(),
+                });
+            }
+        }
         out.deps.extend(mod_deps);
         out.local_findings.extend(mod_findings);
 
@@ -235,20 +263,59 @@ fn strip_single_line_parens(s: &str) -> Option<&str> {
     Some(inner.trim())
 }
 
+struct GoReplace {
+    old_mod: String,
+    old_ver: Option<String>,
+    new_mod: String,
+    new_ver: String,
+}
+
+fn unquote_go_token(tok: &str) -> Option<&str> {
+    if let Some(rest) = tok.strip_prefix('"') {
+        let inner = rest.strip_suffix('"')?;
+        (!inner.contains(['\\', '"'])).then_some(inner)
+    } else if let Some(rest) = tok.strip_prefix('`') {
+        let inner = rest.strip_suffix('`')?;
+        (!inner.contains('`')).then_some(inner)
+    } else {
+        (!tok.contains(['"', '`', '\\'])).then_some(tok)
+    }
+}
+
+fn is_local_go_replace_path(target: &str) -> bool {
+    let b = target.as_bytes();
+    matches!(target, "." | "..")
+        || target.starts_with("./")
+        || target.starts_with("../")
+        || target.starts_with('/')
+        || target.starts_with(".\\")
+        || target.starts_with("..\\")
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'/' | b'\\'))
+}
+
+fn parse_go_tokens(s: &str) -> Option<Vec<&str>> {
+    let raw: Vec<&str> = s.split_whitespace().collect();
+    if !(1..=2).contains(&raw.len()) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for tok in raw {
+        out.push(unquote_go_token(tok).filter(|t| !t.is_empty())?);
+    }
+    Some(out)
+}
+
 fn parse_require_entry(entry: &str, manifest_path: &str, deps: &mut Vec<Dependency>) -> bool {
-    let parts: Vec<&str> = entry.split_whitespace().collect();
-    if parts.len() != 2 {
+    let Some(parts) = parse_go_tokens(entry).filter(|p| p.len() == 2) else {
         return false;
-    }
-    let name = parts[0].trim_matches('"');
-    let version = parts[1].trim_matches('"');
-    if name.is_empty() || version.is_empty() {
-        return false;
-    }
+    };
     deps.push(Dependency {
         ecosystem: Ecosystem::Go,
-        name: name.to_string(),
-        version: Some(version.to_string()),
+        name: parts[0].to_string(),
+        version: Some(parts[1].to_string()),
         commit: None,
         scope: Scope::Runtime,
         manifest_path: manifest_path.to_string(),
@@ -256,36 +323,48 @@ fn parse_require_entry(entry: &str, manifest_path: &str, deps: &mut Vec<Dependen
     true
 }
 
-fn parse_replace_entry(entry: &str, manifest_path: &str, findings: &mut Vec<LocalFinding>) -> bool {
-    let Some((lhs, rhs)) = entry.split_once("=>") else {
+fn parse_replace_entry(
+    entry: &str,
+    manifest_path: &str,
+    replaces: &mut Vec<GoReplace>,
+    findings: &mut Vec<LocalFinding>,
+) -> bool {
+    let Some((lhs_raw, rhs_raw)) = entry.split_once("=>") else {
         return false;
     };
-    let pkg = lhs
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_matches('"');
-    let target = rhs
-        .split_whitespace()
-        .next()
-        .unwrap_or("")
-        .trim_matches('"');
-    if pkg.is_empty() || target.is_empty() {
+    let (Some(lhs), Some(rhs)) = (parse_go_tokens(lhs_raw), parse_go_tokens(rhs_raw)) else {
+        return false;
+    };
+    let old_mod = lhs[0];
+    let old_ver = lhs.get(1).copied();
+    if rhs.len() == 1 {
+        return is_local_go_replace_path(rhs[0]);
+    }
+    let (new_mod, new_ver) = (rhs[0], rhs[1]);
+    if is_local_go_replace_path(new_mod) {
         return false;
     }
-    if target.starts_with("git+") || target.contains("://") {
+    if new_mod != old_mod {
         findings.push(LocalFinding {
             rule: RuleId::D04,
             ecosystem: Ecosystem::Go,
-            package: pkg.to_string(),
-            version: None,
+            package: old_mod.to_string(),
+            version: old_ver.map(String::from),
             scope: Scope::Runtime,
             manifest_path: manifest_path.to_string(),
             advisory: "non-standard-source".to_string(),
             severity: Severity::High,
-            summary: format!("Non-local URL replace in {manifest_path}: {target}"),
+            summary: format!(
+                "Non-standard Go module replace in {manifest_path}: {old_mod} => {new_mod} {new_ver}"
+            ),
         });
     }
+    replaces.push(GoReplace {
+        old_mod: old_mod.to_string(),
+        old_ver: old_ver.map(String::from),
+        new_mod: new_mod.to_string(),
+        new_ver: new_ver.to_string(),
+    });
     true
 }
 
