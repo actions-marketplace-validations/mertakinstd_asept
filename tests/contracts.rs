@@ -1214,6 +1214,7 @@ fn cargo_virtual_workspace_scopes_and_staged_member_tomls() {
     let server = MockOsvServer::start();
     server.add_crate_vuln("proptest", "1.0.0", "RUSTSEC-2026-3001", "HIGH");
     server.add_crate_vuln("tempfile", "3.0.0", "RUSTSEC-2026-3002", "HIGH");
+    server.add_crate_vuln("real-crate", "1.0.0", "RUSTSEC-2026-3003", "HIGH");
 
     let cache = TempDir::new("ws-cache");
     let repo = make_repo(
@@ -1221,21 +1222,25 @@ fn cargo_virtual_workspace_scopes_and_staged_member_tomls() {
         &[
             (
                 "Cargo.toml",
-                "[workspace]\nmembers = [\"crates/app\", \"crates/core\"]\n[workspace.dependencies]\nproptest = \"1.0.0\"\n",
+                "[workspace]\nmembers = [\"crates/app\", \"crates/core\"]\n[workspace.dependencies]\nproptest = \"1.0.0\"\nrenamed-dep = { package = \"real-crate\", version = \"1.0.0\" }\n",
             ),
             (
                 "crates/app/Cargo.toml",
-                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ncore = { path = \"../core\" }\nws-git = { git = \"https://example.com/ws-git.git\" }\n[dev-dependencies]\nproptest = { workspace = true }\n",
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ncore = { path = \"../core\" }\nrenamed-dep = { workspace = true }\n[dev-dependencies]\nproptest = { workspace = true }\nws-git = { git = \"https://example.com/ws-git.git\" }\n",
             ),
             (
                 "crates/core/Cargo.toml",
-                "[package]\nname = \"core\"\nversion = \"0.1.0\"\n[dev-dependencies]\ntempfile = \"3.0.0\"\n",
+                "[package]\nname = \"core\"\nversion = \"0.1.0\"\n[dependencies]\nws-git = { git = \"https://example.com/ws-git.git\" }\n[dev-dependencies]\ntempfile = \"3.0.0\"\nreal-crate = \"1.0.0\"\n",
             ),
             (
                 "Cargo.lock",
                 &format!(
-                    "{}\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"core\", \"proptest\", \"ws-git\"]\n\n[[package]]\nname = \"core\"\nversion = \"0.1.0\"\ndependencies = [\"tempfile\"]\n\n[[package]]\nname = \"ws-git\"\nversion = \"0.1.0\"\nsource = \"git+https://example.com/ws-git.git#deadbeef\"\n",
-                    cargo_lock(&[("proptest", "1.0.0"), ("tempfile", "3.0.0")])
+                    "{}\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"core\", \"proptest\", \"real-crate\", \"ws-git\"]\n\n[[package]]\nname = \"core\"\nversion = \"0.1.0\"\ndependencies = [\"tempfile\", \"real-crate\", \"ws-git\"]\n\n[[package]]\nname = \"ws-git\"\nversion = \"0.1.0\"\nsource = \"git+https://example.com/ws-git.git#deadbeef\"\n",
+                    cargo_lock(&[
+                        ("proptest", "1.0.0"),
+                        ("tempfile", "3.0.0"),
+                        ("real-crate", "1.0.0"),
+                    ])
                 ),
             ),
         ],
@@ -1244,34 +1249,60 @@ fn cargo_virtual_workspace_scopes_and_staged_member_tomls() {
     for pkg in ["proptest", "tempfile"] {
         assert_d01(&findings, pkg, "dev", "observe");
     }
+    assert_d01(&findings, "real-crate", "runtime", "blocking");
     assert_eq!(
         findings
             .iter()
-            .filter(|f| f["package"] == "ws-git" && f["rule"] == "D04")
+            .filter(|f| f["package"] == "ws-git"
+                && f["rule"] == "D04"
+                && f["scope"] == "runtime"
+                && f["status"] == "blocking")
             .count(),
         1
     );
 
-    // Remove ws-git and stage ONLY root Cargo.lock -> member Cargo.toml dev-deps still classify as dev and exit 0.
+    // Remove ws-git and stage ONLY root Cargo.lock -> member Cargo.toml dev-deps still classify as dev,
+    // and renamed [workspace.dependencies] alias in scope_only_paths stays runtime/blocking.
     write_repo_file(
         repo.path(),
         "crates/app/Cargo.toml",
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ncore = { path = \"../core\" }\n[dev-dependencies]\nproptest = { workspace = true }\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\ncore = { path = \"../core\" }\nrenamed-dep = { workspace = true }\n[dev-dependencies]\nproptest = { workspace = true }\n",
+    );
+    write_repo_file(
+        repo.path(),
+        "crates/core/Cargo.toml",
+        "[package]\nname = \"core\"\nversion = \"0.1.0\"\n[dev-dependencies]\ntempfile = \"3.0.0\"\nreal-crate = \"1.0.0\"\n",
     );
     commit_all(repo.path());
     write_repo_file(
         repo.path(),
         "Cargo.lock",
         &format!(
-            "{}\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"core\", \"proptest\"]\n\n[[package]]\nname = \"core\"\nversion = \"0.1.0\"\ndependencies = [\"tempfile\"]\n",
-            cargo_lock(&[("proptest", "1.0.0"), ("tempfile", "3.0.0")])
+            "{}\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\"core\", \"proptest\", \"real-crate\"]\n\n[[package]]\nname = \"core\"\nversion = \"0.1.0\"\ndependencies = [\"tempfile\", \"real-crate\"]\n",
+            cargo_lock(&[
+                ("proptest", "1.0.0"),
+                ("tempfile", "3.0.0"),
+                ("real-crate", "1.0.0"),
+            ])
         ),
     );
     git(repo.path(), &["add", "Cargo.lock"]);
-    let st_findings = check_staged_findings(repo.path(), &server, &cache, false, 0);
+    let st_findings = check_staged_findings(repo.path(), &server, &cache, false, 1);
     for pkg in ["proptest", "tempfile"] {
         assert_d01(&st_findings, pkg, "dev", "observe");
     }
+    assert_d01(&st_findings, "real-crate", "runtime", "blocking");
+
+    // Unsupported Cargo.lock version fails closed with D03 unparseable-lockfile.
+    write_repo_file(
+        repo.path(),
+        "Cargo.lock",
+        "version = 99\n\n[[package]]\nname = \"proptest\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+    );
+    let bad_ver = check_findings(repo.path(), &server, &cache, 1);
+    assert!(bad_ver.iter().any(|f| f["rule"] == "D03"
+        && f["advisory"] == "unparseable-lockfile"
+        && f["status"] == "blocking"));
 }
 
 // Guards npm workspaces skip, aliased package entry.name resolution, devOptional -> dev, file: skip, and D04 git dedup.

@@ -42,7 +42,7 @@ pub fn parse(
     out: &mut ParsedSurface,
 ) {
     let mut scopes_by_dir: HashMap<String, ManifestScopes> = HashMap::new();
-    let mut d04_seen: HashSet<String> = HashSet::new();
+    let mut d04_seen: HashSet<(String, Scope)> = HashSet::new();
 
     parse_cargo_manifests(
         files,
@@ -60,9 +60,12 @@ fn parse_cargo_manifests(
     tracked_paths: &HashSet<String>,
     scope_only_paths: &HashSet<String>,
     scopes_by_dir: &mut HashMap<String, ManifestScopes>,
-    d04_seen: &mut HashSet<String>,
+    d04_seen: &mut HashSet<(String, Scope)>,
     out: &mut ParsedSurface,
 ) {
+    let mut parsed_manifests: Vec<(&str, String, bool, toml::Value)> = Vec::new();
+    let mut ws_aliases_by_dir: HashMap<String, HashMap<String, String>> = HashMap::new();
+
     for (path, content) in files {
         if Path::new(path).file_name().and_then(|s| s.to_str()) != Some("Cargo.toml") {
             continue;
@@ -88,12 +91,34 @@ fn parse_cargo_manifests(
             .and_then(|p| p.to_str())
             .unwrap_or("")
             .to_string();
+
+        if let Some(ws) = doc.get("workspace") {
+            let aliases = ws_aliases_by_dir.entry(dir.clone()).or_default();
+            if let Some(ws_deps) = ws.get("dependencies").and_then(|d| d.as_table()) {
+                for (alias, val) in ws_deps {
+                    if let Some(real_pkg) = val
+                        .as_table()
+                        .and_then(|t| t.get("package"))
+                        .and_then(|p| p.as_str())
+                    {
+                        aliases.insert(alias.clone(), real_pkg.to_string());
+                    }
+                }
+            }
+        }
+
+        parsed_manifests.push((path.as_str(), dir, emit_findings, doc));
+    }
+
+    for (path, dir, emit_findings, doc) in parsed_manifests {
+        let ws_aliases = nearest_ws_aliases(&dir, &ws_aliases_by_dir);
         let entry = scopes_by_dir.entry(dir).or_default();
 
         let mut has_external_deps = false;
         collect_scoped_dep_tables(
             &doc,
             path,
+            ws_aliases,
             entry,
             &mut has_external_deps,
             emit_findings.then_some((&mut *d04_seen, &mut *out)),
@@ -109,6 +134,7 @@ fn parse_cargo_manifests(
                 Scope::Runtime,
                 path,
                 None,
+                None,
                 &mut has_external_deps,
                 Some((&mut *d04_seen, &mut *out)),
             );
@@ -119,6 +145,7 @@ fn parse_cargo_manifests(
                 collect_scoped_dep_tables(
                     target_val,
                     path,
+                    ws_aliases,
                     entry,
                     &mut has_external_deps,
                     emit_findings.then_some((&mut *d04_seen, &mut *out)),
@@ -134,7 +161,7 @@ fn parse_cargo_manifests(
                 .get("package")
                 .and_then(|p| p.get("name"))
                 .and_then(|n| n.as_str())
-                .unwrap_or(path.as_str())
+                .unwrap_or(path)
                 .to_string();
             push_unlocked_d03(
                 out,
@@ -149,10 +176,25 @@ fn parse_cargo_manifests(
     }
 }
 
+fn nearest_ws_aliases<'a>(
+    dir: &str,
+    ws_aliases_by_dir: &'a HashMap<String, HashMap<String, String>>,
+) -> Option<&'a HashMap<String, String>> {
+    let mut cur = Some(Path::new(dir));
+    while let Some(p) = cur {
+        let key = p.to_str().unwrap_or("");
+        if let Some(aliases) = ws_aliases_by_dir.get(key) {
+            return Some(aliases);
+        }
+        cur = p.parent();
+    }
+    None
+}
+
 fn parse_cargo_locks(
     files: &BTreeMap<String, String>,
     scopes_by_dir: &HashMap<String, ManifestScopes>,
-    d04_seen: &mut HashSet<String>,
+    d04_seen: &mut HashSet<(String, Scope)>,
     out: &mut ParsedSurface,
 ) {
     for (path, content) in files {
@@ -171,7 +213,17 @@ fn parse_cargo_locks(
                 continue;
             }
         };
-        if lock.version.is_none() && lock.root.is_none() && lock.package.is_empty() {
+        if let Some(ver) = &lock.version {
+            if !ver.as_integer().is_some_and(|v| (1..=4).contains(&v)) {
+                push_unparseable_d03(
+                    out,
+                    Ecosystem::Cargo,
+                    path,
+                    format!("Unsupported Cargo.lock version ({ver}) in {path}"),
+                );
+                continue;
+            }
+        } else if lock.root.is_none() && lock.package.is_empty() {
             push_unparseable_d03(
                 out,
                 Ecosystem::Cargo,
@@ -196,7 +248,7 @@ fn parse_cargo_locks(
 
             let scope = scope_map.get(&idx).copied().unwrap_or(Scope::Runtime);
             if !STANDARD_CRATES_IO_SOURCES.contains(&source_str)
-                && d04_seen.insert(pkg.name.clone())
+                && d04_seen.insert((pkg.name.clone(), scope))
             {
                 out.local_findings.push(LocalFinding {
                     rule: RuleId::D04,
@@ -226,9 +278,10 @@ fn parse_cargo_locks(
 fn collect_scoped_dep_tables(
     container: &toml::Value,
     manifest_path: &str,
+    ws_aliases: Option<&HashMap<String, String>>,
     entry: &mut ManifestScopes,
     has_external: &mut bool,
-    mut emit_out: Option<(&mut HashSet<String>, &mut ParsedSurface)>,
+    mut emit_out: Option<(&mut HashSet<(String, Scope)>, &mut ParsedSurface)>,
 ) {
     for (key, scope, names) in [
         ("dependencies", Scope::Runtime, &mut entry.runtime),
@@ -240,6 +293,7 @@ fn collect_scoped_dep_tables(
             container.get(key),
             scope,
             manifest_path,
+            ws_aliases,
             Some(names),
             has_external,
             sub_out,
@@ -251,25 +305,37 @@ fn collect_dep_table(
     table_val: Option<&toml::Value>,
     scope: Scope,
     manifest_path: &str,
+    ws_aliases: Option<&HashMap<String, String>>,
     mut names_out: Option<&mut HashSet<String>>,
     has_external: &mut bool,
-    mut emit_out: Option<(&mut HashSet<String>, &mut ParsedSurface)>,
+    mut emit_out: Option<(&mut HashSet<(String, Scope)>, &mut ParsedSurface)>,
 ) {
     let Some(table) = table_val.and_then(|v| v.as_table()) else {
         return;
     };
     for (key, val) in table {
-        let pkg_name = val
-            .as_table()
+        let val_table = val.as_table();
+        let pkg_name = val_table
             .and_then(|t| t.get("package"))
             .and_then(|p| p.as_str())
+            .or_else(|| {
+                let is_ws = val_table
+                    .and_then(|t| t.get("workspace"))
+                    .and_then(toml::Value::as_bool)
+                    .unwrap_or(false);
+                if is_ws {
+                    ws_aliases.and_then(|m| m.get(key)).map(String::as_str)
+                } else {
+                    None
+                }
+            })
             .unwrap_or(key.as_str())
             .to_string();
         if let Some(names) = names_out.as_deref_mut() {
             names.insert(pkg_name.clone());
         }
 
-        let is_path_only = val.as_table().is_some_and(|t| {
+        let is_path_only = val_table.is_some_and(|t| {
             t.contains_key("path") && !t.contains_key("version") && !t.contains_key("git")
         });
         if !is_path_only {
@@ -277,11 +343,10 @@ fn collect_dep_table(
         }
 
         if let Some((d04_seen, out)) = emit_out.as_mut()
-            && let Some(git_url) = val
-                .as_table()
+            && let Some(git_url) = val_table
                 .and_then(|t| t.get("git"))
                 .and_then(|g| g.as_str())
-            && d04_seen.insert(pkg_name.clone())
+            && d04_seen.insert((pkg_name.clone(), scope))
         {
             out.local_findings.push(LocalFinding {
                 rule: RuleId::D04,
