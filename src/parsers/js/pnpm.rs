@@ -6,7 +6,7 @@ use super::common::{
     strip_quotes,
 };
 use crate::ir::{Ecosystem, Scope};
-use crate::parsers::common::{ParsedSurface, push_unparseable_d03};
+use crate::parsers::common::{ParsedSurface, push_unparseable_d03, starts_with_ignore_ascii_case};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Default)]
@@ -62,7 +62,7 @@ pub(super) fn parse(
 
     let mut current_snap_name: Option<String> = None;
     let mut in_snap_deps = false;
-    let mut has_recognized_section = false;
+    let mut lockfile_major: Option<u32> = None;
     let mut has_invalid_line = false;
 
     for raw_line in content.lines() {
@@ -112,17 +112,14 @@ pub(super) fn parse(
                 section = TopSection::None { allow_block: false };
                 continue;
             }
-            if matches!(
-                top_key,
-                "lockfileVersion"
-                    | "packages"
-                    | "importers"
-                    | "snapshots"
-                    | "dependencies"
-                    | "devDependencies"
-                    | "optionalDependencies"
-            ) {
-                has_recognized_section = true;
+            if top_key == "lockfileVersion" {
+                if let Some(major) = parse_pnpm_lockfile_major(top_val)
+                    && major >= 6
+                {
+                    lockfile_major = Some(major);
+                } else {
+                    has_invalid_line = true;
+                }
             }
             section = if top_val == "{}" {
                 TopSection::None { allow_block: false }
@@ -350,7 +347,7 @@ pub(super) fn parse(
         }
     }
 
-    if !has_recognized_section || has_invalid_line {
+    if lockfile_major.is_none() || has_invalid_line {
         push_unparseable_d03(
             out,
             Ecosystem::Npm,
@@ -368,6 +365,7 @@ pub(super) fn parse(
 
     let propagated = propagate_scopes_by_name(&runtime_seeds, &dev_seeds, &edges);
     let mut dedup: JsDepMap = BTreeMap::new();
+    let mut has_unparseable_entry = false;
 
     for pkg in packages {
         if is_local_pnpm_package(&pkg) {
@@ -402,7 +400,7 @@ pub(super) fn parse(
         };
 
         let non_std_source = non_standard_pnpm_source(&pkg);
-        record_js_entry(
+        if !record_js_entry(
             path,
             ParsedJsEntry {
                 name,
@@ -414,10 +412,39 @@ pub(super) fn parse(
             &mut dedup,
             d04_seen,
             out,
+        ) {
+            has_unparseable_entry = true;
+        }
+    }
+
+    if has_unparseable_entry {
+        push_unparseable_d03(
+            out,
+            Ecosystem::Npm,
+            path,
+            format!("Unrecognized or malformed pnpm-lock.yaml in {path}"),
         );
     }
 
     emit_deduped_js_deps(path, dedup, d04_seen, out);
+}
+
+fn parse_pnpm_lockfile_major(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    let scalar = if let Some(q) = s.bytes().next().filter(|&b| b == b'\'' || b == b'"') {
+        let (inner, after) = s[1..].split_once(q as char)?;
+        let tail = after.trim();
+        if !tail.is_empty() && !tail.starts_with('#') {
+            return None;
+        }
+        inner.trim()
+    } else {
+        s.split('#').next()?.trim()
+    };
+    let is_digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = scalar.split('.');
+    let major = parts.next().filter(|p| is_digits(p))?;
+    parts.all(is_digits).then(|| major.parse().ok()).flatten()
 }
 
 fn is_local_pnpm_package(pkg: &PnpmPackage) -> bool {
@@ -429,7 +456,7 @@ fn is_local_pnpm_package(pkg: &PnpmPackage) -> bool {
         .resolution
         .tarball
         .as_deref()
-        .is_some_and(|u| u.starts_with("file:"))
+        .is_some_and(|u| starts_with_ignore_ascii_case(u, "file:"))
     {
         return true;
     }
@@ -459,9 +486,9 @@ fn non_standard_pnpm_source(pkg: &PnpmPackage) -> Option<String> {
         return None;
     }
     let key = pkg.raw_key.trim_start_matches('/');
-    if key.starts_with("github.com/")
-        || key.starts_with("gitlab.com/")
-        || key.starts_with("bitbucket.org/")
+    if starts_with_ignore_ascii_case(key, "github.com/")
+        || starts_with_ignore_ascii_case(key, "gitlab.com/")
+        || starts_with_ignore_ascii_case(key, "bitbucket.org/")
         || is_non_standard_npm_spec(key)
     {
         return Some(key.to_string());

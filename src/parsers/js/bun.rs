@@ -36,37 +36,30 @@ pub(super) fn parse(
             return;
         }
     };
-    let Some(obj) = doc.as_object() else {
+    let fail = |out: &mut ParsedSurface, msg: &str| {
         push_unparseable_d03(
             out,
             Ecosystem::Npm,
             path,
-            format!("Malformed bun.lock ({path}): expected JSON object"),
+            format!("Malformed bun.lock ({path}): {msg}"),
         );
+    };
+    let Some(obj) = doc.as_object() else {
+        fail(out, "expected JSON object");
         return;
     };
-    if !obj.contains_key("lockfileVersion")
-        && !obj.contains_key("packages")
-        && !obj.contains_key("workspaces")
-    {
-        push_unparseable_d03(
-            out,
-            Ecosystem::Npm,
-            path,
-            format!("Unsupported or malformed bun.lock in {path}"),
-        );
-        return;
-    }
-
     if obj.get("workspaces").is_some_and(|v| !v.is_object()) {
-        push_unparseable_d03(
-            out,
-            Ecosystem::Npm,
-            path,
-            format!("Malformed bun.lock ({path}): workspaces must be an object"),
-        );
+        fail(out, "workspaces must be an object");
         return;
     }
+    let Some(packages_val) = obj.get("packages") else {
+        fail(out, "missing packages map");
+        return;
+    };
+    let Some(packages) = packages_val.as_object() else {
+        fail(out, "packages must be an object");
+        return;
+    };
 
     let mut seeds = collect_package_json_scopes(path, files, tracked_paths);
     if let Some(workspaces) = obj.get("workspaces").and_then(Value::as_object) {
@@ -77,44 +70,33 @@ pub(super) fn parse(
         }
     }
 
-    let Some(packages_val) = obj.get("packages") else {
-        return;
-    };
-    let Some(packages) = packages_val.as_object() else {
-        push_unparseable_d03(
-            out,
-            Ecosystem::Npm,
-            path,
-            format!("Malformed bun.lock ({path}): packages must be an object"),
-        );
-        return;
-    };
-    if packages.values().any(|v| !v.is_array()) {
-        push_unparseable_d03(
-            out,
-            Ecosystem::Npm,
-            path,
-            format!("Malformed bun.lock ({path}): package entries must be arrays"),
-        );
-        return;
-    }
-
     let mut edges: HashMap<String, Vec<String>> = HashMap::new();
-    let parsed_entries: Vec<BunEntry> = packages
-        .values()
-        .filter_map(Value::as_array)
-        .filter_map(|arr| parse_bun_package_entry(arr, &mut edges))
-        .collect();
+    let mut parsed_entries: Vec<BunEntry> = Vec::new();
+    for val in packages.values() {
+        let Some(arr) = val.as_array() else {
+            fail(out, "package entries must be arrays");
+            return;
+        };
+        match parse_bun_package_entry(arr, &mut edges) {
+            Ok(Some(entry)) => parsed_entries.push(entry),
+            Ok(None) => {}
+            Err(()) => {
+                fail(out, "invalid package tuple");
+                return;
+            }
+        }
+    }
 
     let propagated = propagate_scopes_by_name(&seeds.runtime, &seeds.dev, &edges);
     let mut dedup: JsDepMap = BTreeMap::new();
+    let mut has_unparseable_entry = false;
 
     for entry in parsed_entries {
         let scope = propagated
             .get(&entry.name)
             .copied()
             .unwrap_or(Scope::Runtime);
-        record_js_entry(
+        if !record_js_entry(
             path,
             ParsedJsEntry {
                 name: entry.name,
@@ -126,7 +108,13 @@ pub(super) fn parse(
             &mut dedup,
             d04_seen,
             out,
-        );
+        ) {
+            has_unparseable_entry = true;
+        }
+    }
+
+    if has_unparseable_entry {
+        fail(out, "package entry missing version");
     }
 
     emit_deduped_js_deps(path, dedup, d04_seen, out);
@@ -135,11 +123,24 @@ pub(super) fn parse(
 fn parse_bun_package_entry(
     arr: &[Value],
     edges: &mut HashMap<String, Vec<String>>,
-) -> Option<BunEntry> {
-    let ident = arr.first().and_then(Value::as_str)?;
-    let (raw_name, raw_spec) = split_npm_name_and_spec(ident)?;
+) -> Result<Option<BunEntry>, ()> {
+    let ident = match arr {
+        [Value::String(id)]
+        | [Value::String(id), Value::String(_)]
+        | [Value::String(id), Value::String(_), Value::Object(_)]
+        | [
+            Value::String(id),
+            Value::String(_),
+            Value::Object(_),
+            Value::String(_),
+        ]
+        | [Value::String(id), Value::Object(_)]
+        | [Value::String(id), Value::Object(_), Value::String(_)] => id.as_str(),
+        _ => return Err(()),
+    };
+    let (raw_name, raw_spec) = split_npm_name_and_spec(ident).ok_or(())?;
     if is_local_js_protocol(raw_spec) {
-        return None;
+        return Ok(None);
     }
 
     let name = raw_name.to_string();
@@ -175,11 +176,11 @@ fn parse_bun_package_entry(
         None
     };
 
-    Some(BunEntry {
+    Ok(Some(BunEntry {
         name,
         concrete_version,
         non_std_source,
-    })
+    }))
 }
 
 fn collect_dep_names(val: Option<&Value>, out: &mut HashSet<String>) {

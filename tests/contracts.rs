@@ -1318,7 +1318,7 @@ fn npm_workspaces_aliases_dev_optional_file_and_d04_dedup() {
         &[
             (
                 "package.json",
-                r#"{"name":"root","dependencies":{"git-dep":"git+https://example.com/git-dep.git"}}"#,
+                r#"{"name":"root","dependencies":{"git-dep":"GIT+HTTPS://example.com/git-dep.git","upper-url":"HTTPS://evil.example/upper.tgz"}}"#,
             ),
             (
                 "package-lock.json",
@@ -1327,10 +1327,11 @@ fn npm_workspaces_aliases_dev_optional_file_and_d04_dedup() {
   "packages": {
     "": { "name": "root", "version": "1.0.0" },
     "packages/my-app": { "name": "my-app", "version": "1.0.0" },
-    "node_modules/local-file": { "version": "1.0.0", "resolved": "file:../local-file" },
-    "node_modules/string-width-cjs": { "name": "string-width", "version": "4.2.3", "resolved": "https://registry.npmjs.org/string-width/-/string-width-4.2.3.tgz" },
+    "node_modules/local-file": { "version": "1.0.0", "resolved": "FILE:../local-file" },
+    "node_modules/string-width-cjs": { "name": "string-width", "version": "4.2.3", "resolved": "HTTPS://registry.npmjs.org/string-width/-/string-width-4.2.3.tgz" },
     "node_modules/esbuild-linux": { "version": "0.19.0", "devOptional": true, "resolved": "https://registry.npmjs.org/esbuild-linux/-/esbuild-linux-0.19.0.tgz" },
-    "node_modules/git-dep": { "version": "1.0.0", "resolved": "git+https://example.com/git-dep.git#abc" }
+    "node_modules/git-dep": { "version": "1.0.0", "resolved": "GIT+HTTPS://example.com/git-dep.git#abc" },
+    "node_modules/versionless-custom": { "resolved": "HTTPS://evil.example/versionless.tgz" }
   }
 }"#,
             ),
@@ -1352,6 +1353,8 @@ fn npm_workspaces_aliases_dev_optional_file_and_d04_dedup() {
             .count(),
         1
     );
+    assert_d04(&findings, "upper-url");
+    assert_d04(&findings, "versionless-custom");
 }
 
 // Guards Python multi-line hash-pinned requirements.txt, -e git+ vs -e ., compound pins, no-space @ URLs, and uv.lock private registry D04.
@@ -2670,6 +2673,18 @@ custom-git@https://github.com/evil/custom-git.git:
 "remote-patch@npm:^1.0.0":
   version: 1.0.0
   resolution: "remote-patch@patch:remote-patch@npm%3A1.0.0#https://evil.example/p.patch"
+
+"opt-remote-patch@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "opt-remote-patch@patch:opt-remote-patch@npm%3A1.0.0#optional!https://evil.example/opt.patch"
+
+"pct-remote-patch@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "pct-remote-patch@patch:pct-remote-patch@npm%3A1.0.0#https%3A%2F%2Fevil.example%2Fpct.patch"
+
+"dbl-pct-remote-patch@npm:^1.0.0":
+  version: 1.0.0
+  resolution: "dbl-pct-remote-patch@patch:dbl-pct-remote-patch@npm%3A1.0.0#https%253A%252F%252Fevil.example%252Fdbl.patch"
 "#,
             ),
         ],
@@ -2682,7 +2697,14 @@ custom-git@https://github.com/evil/custom-git.git:
     assert_d01(&findings_berry, "berry-dev", "dev", "observe");
     assert_d04_packages(
         &findings_berry,
-        &["craft-patch", "remote-patch", "rogue-berry"],
+        &[
+            "craft-patch",
+            "dbl-pct-remote-patch",
+            "opt-remote-patch",
+            "pct-remote-patch",
+            "remote-patch",
+            "rogue-berry",
+        ],
     );
 }
 
@@ -3412,6 +3434,14 @@ fn parsers_fail_closed_on_malformed_yarn_pnpm_and_go() {
             "yarn-v1-uncoloned-header",
             "# yarn lockfile v1\ngarbage line without colon\nlodash@^4.17.21:\n  version \"4.17.21\"\n  resolved \"https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz\"\n",
         ),
+        (
+            "yarn-v1-truncated-stanza",
+            "# yarn lockfile v1\n\nlodash@^4.17.21:\n",
+        ),
+        (
+            "yarn-v1-malformed-dep-line",
+            "# yarn lockfile v1\n\nfoo@^1.0.0:\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/foo/-/foo-1.0.0.tgz\"\n  dependencies:\n    malformed_no_value\n",
+        ),
     ] {
         assert_unparseable(label, &[("yarn.lock", content)], "yarn.lock");
     }
@@ -3445,6 +3475,11 @@ fn parsers_fail_closed_on_malformed_yarn_pnpm_and_go() {
             "pnpm-malformed-resolution",
             "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: {{{not-yaml\n",
         ),
+        (
+            "pnpm-v5-legacy",
+            "lockfileVersion: 5.4\npackages:\n  /lodash/4.17.21:\n    resolution: {integrity: sha512-abc}\n",
+        ),
+        ("pnpm-missing-version", "importers:\n  .: {}\n"),
     ] {
         assert_unparseable(label, &[("pnpm-lock.yaml", content)], "pnpm-lock.yaml");
     }
@@ -3460,6 +3495,33 @@ fn parsers_fail_closed_on_malformed_yarn_pnpm_and_go() {
     ] {
         assert_clean(label, &[("pnpm-lock.yaml", content)]);
     }
+
+    // Bun: fail closed on missing packages map or malformed tuple; pass on authentic empty packages.
+    for (label, content) in [
+        ("bun-missing-packages", r#"{"lockfileVersion": 1}"#),
+        (
+            "bun-malformed-empty-tuple",
+            r#"{"lockfileVersion": 1, "packages": {"foo": []}}"#,
+        ),
+        (
+            "bun-malformed-no-version",
+            r#"{"lockfileVersion": 1, "packages": {"foo": ["foo"]}}"#,
+        ),
+        (
+            "bun-malformed-meta",
+            r#"{"lockfileVersion": 1, "packages": {"foo": ["foo@1.0.0", "", "not-an-object"]}}"#,
+        ),
+        (
+            "bun-malformed-extra-elem",
+            r#"{"lockfileVersion": 1, "packages": {"foo": ["foo@1.0.0", "", {}, "sha512-x", 999]}}"#,
+        ),
+    ] {
+        assert_unparseable(label, &[("bun.lock", content)], "bun.lock");
+    }
+    assert_clean(
+        "bun-valid-empty",
+        &[("bun.lock", r#"{"lockfileVersion": 1, "packages": {}}"#)],
+    );
 
     // Go: fail closed on empty/unclosed/malformed go.mod, extra require tokens, empty go.sum with dep,
     // 2-token go.sum, and empty hash alg/digest; pass on comments without leading space & zero-dep module.

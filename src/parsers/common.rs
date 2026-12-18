@@ -91,3 +91,13 @@ pub(super) fn has_sibling_file(
     let candidate = sibling_path(manifest_rel, target_filename);
     files.contains_key(&candidate) || tracked_paths.contains(&candidate)
 }
+
+pub(super) fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+pub(super) fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    starts_with_ignore_ascii_case(s, prefix)
+        .then(|| s.get(prefix.len()..))
+        .flatten()
+}

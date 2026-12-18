@@ -6,10 +6,11 @@ mod yarn;
 use crate::ir::{Ecosystem, Scope};
 use crate::parsers::common::{
     ParsedSurface, has_any_sibling_or_ancestor_file, push_unlocked_d03, push_unparseable_d03,
+    starts_with_ignore_ascii_case,
 };
 use common::{
-    JS_LOCKFILES, JsDepMap, PackageJson, emit_deduped_js_deps, is_non_standard_npm_spec,
-    is_standard_npm_url, push_js_d04, record_js_dep,
+    JS_LOCKFILES, JsDepMap, PackageJson, ParsedJsEntry, emit_deduped_js_deps,
+    is_non_standard_npm_spec, is_standard_npm_url, push_js_d04, record_js_entry,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -155,6 +156,7 @@ fn parse_package_lock(
     };
 
     let mut dedup: JsDepMap = BTreeMap::new();
+    let mut has_unparseable_entry = false;
 
     for (key, entry) in packages {
         if key.is_empty() || entry.link || !key.contains("node_modules/") {
@@ -163,13 +165,10 @@ fn parse_package_lock(
         if entry
             .resolved
             .as_deref()
-            .is_some_and(|u| u.starts_with("file:"))
+            .is_some_and(|u| starts_with_ignore_ascii_case(u, "file:"))
         {
             continue;
         }
-        let Some(version) = entry.version else {
-            continue;
-        };
         let name = extract_npm_name(&key, entry.name.as_deref());
         if name.is_empty() {
             continue;
@@ -179,18 +178,41 @@ fn parse_package_lock(
         } else {
             Scope::Runtime
         };
-        let is_non_standard = entry
+        let non_std_source = entry
             .resolved
             .as_deref()
-            .is_some_and(|url| !is_standard_npm_url(url));
+            .filter(|url| !is_standard_npm_url(url))
+            .map(String::from);
+        let version = entry
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(String::from);
 
-        record_js_dep(
+        if !record_js_entry(
+            path,
+            ParsedJsEntry {
+                name,
+                version,
+                scope,
+                non_std_source,
+            },
+            "npm package-lock",
             &mut dedup,
-            name,
-            version,
-            scope,
-            is_non_standard,
-            entry.resolved,
+            d04_seen,
+            out,
+        ) {
+            has_unparseable_entry = true;
+        }
+    }
+
+    if has_unparseable_entry {
+        push_unparseable_d03(
+            out,
+            Ecosystem::Npm,
+            path,
+            format!("Malformed package-lock.json ({path}): package entry missing version"),
         );
     }
 

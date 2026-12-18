@@ -1,5 +1,7 @@
 use crate::ir::{Dependency, Ecosystem, LocalFinding, RuleId, Scope, Severity};
-use crate::parsers::common::ParsedSurface;
+use crate::parsers::common::{
+    ParsedSurface, starts_with_ignore_ascii_case, strip_prefix_ignore_ascii_case,
+};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -134,7 +136,7 @@ fn is_valid_npm_pkg_name(name: &str, had_at_sep: bool) -> bool {
 }
 
 pub(super) fn extract_npm_alias_name(spec: &str) -> Option<String> {
-    let rest = spec.trim().strip_prefix("npm:")?;
+    let rest = strip_prefix_ignore_ascii_case(spec.trim(), "npm:")?;
     let (name, had_at) = if let Some(after_at) = rest.strip_prefix('@') {
         let slash_idx = after_at.find('/')?;
         let after_slash = &after_at[slash_idx + 1..];
@@ -187,7 +189,7 @@ pub(super) fn record_js_entry(
     dedup: &mut JsDepMap,
     d04_seen: &mut HashSet<(String, Scope)>,
     out: &mut ParsedSurface,
-) {
+) -> bool {
     if let Some(version) = entry.version {
         record_js_dep(
             dedup,
@@ -197,6 +199,7 @@ pub(super) fn record_js_entry(
             entry.non_std_source.is_some(),
             entry.non_std_source,
         );
+        true
     } else if let Some(source) = entry.non_std_source {
         push_js_d04(
             path,
@@ -207,6 +210,9 @@ pub(super) fn record_js_entry(
             d04_seen,
             out,
         );
+        true
+    } else {
+        false
     }
 }
 
@@ -289,19 +295,19 @@ pub(super) fn push_js_d04(
 }
 
 pub(super) fn is_standard_npm_url(url: &str) -> bool {
-    url.starts_with(STANDARD_NPM_PREFIX)
+    starts_with_ignore_ascii_case(url, STANDARD_NPM_PREFIX)
 }
 
 pub(super) fn is_standard_yarn_url(url: &str) -> bool {
-    url.starts_with(STANDARD_NPM_PREFIX) || url.starts_with(STANDARD_YARN_PREFIX)
+    starts_with_ignore_ascii_case(url, STANDARD_NPM_PREFIX)
+        || starts_with_ignore_ascii_case(url, STANDARD_YARN_PREFIX)
 }
 
 pub(super) fn is_local_js_protocol(spec: &str) -> bool {
     let s = spec.trim();
-    s.starts_with("workspace:")
-        || s.starts_with("file:")
-        || s.starts_with("link:")
-        || s.starts_with("portal:")
+    ["workspace:", "file:", "link:", "portal:"]
+        .iter()
+        .any(|p| starts_with_ignore_ascii_case(s, p))
 }
 
 pub(super) fn strip_quotes(s: &str) -> &str {
@@ -406,30 +412,34 @@ pub(super) fn is_concrete_semver_like(ver: &str) -> bool {
         && !v.contains("://")
         && !v.contains('/')
         && !v.contains('#')
-        && !v.starts_with("patch:")
-        && !v.starts_with("npm:")
-        && !v.starts_with("exec:")
+        && !starts_with_ignore_ascii_case(v, "patch:")
+        && !starts_with_ignore_ascii_case(v, "npm:")
+        && !starts_with_ignore_ascii_case(v, "exec:")
 }
 
 pub(super) fn is_non_standard_npm_spec(spec: &str) -> bool {
     let s = spec.trim();
-    if s.starts_with("git+")
-        || s.starts_with("git://")
-        || s.starts_with("http://")
-        || s.starts_with("https://")
-        || s.starts_with("ssh://")
-        || s.starts_with("github:")
-        || s.starts_with("gitlab:")
-        || s.starts_with("bitbucket:")
+    if [
+        "git+",
+        "git://",
+        "http://",
+        "https://",
+        "ssh://",
+        "github:",
+        "gitlab:",
+        "bitbucket:",
+    ]
+    .iter()
+    .any(|p| starts_with_ignore_ascii_case(s, p))
     {
         return true;
     }
     // GitHub shorthand: `owner/repo` or `owner/repo#ref` (non-scoped, non-local, no whitespace).
     if !s.starts_with('@')
         && !is_local_js_protocol(s)
-        && !s.starts_with("npm:")
-        && !s.starts_with("patch:")
-        && !s.starts_with("jsr:")
+        && !["npm:", "patch:", "jsr:"]
+            .iter()
+            .any(|p| starts_with_ignore_ascii_case(s, p))
         && !s.contains(char::is_whitespace)
         && let Some((owner, rest)) = s.split_once('/')
     {

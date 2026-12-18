@@ -5,7 +5,10 @@ use super::common::{
     propagate_scopes_by_name, record_js_entry, split_npm_name_and_spec, strip_quotes,
 };
 use crate::ir::{Ecosystem, Scope};
-use crate::parsers::common::{ParsedSurface, push_unparseable_d03};
+use crate::parsers::common::{
+    ParsedSurface, push_unparseable_d03, starts_with_ignore_ascii_case,
+    strip_prefix_ignore_ascii_case,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Default)]
@@ -80,6 +83,7 @@ pub(super) fn parse(
 
     let propagated = propagate_scopes_by_name(&seeds.runtime, &seeds.dev, &edges);
     let mut dedup: JsDepMap = BTreeMap::new();
+    let mut has_unparseable_entry = false;
 
     for entry in entries {
         if is_local_yarn_entry(&entry, is_berry) {
@@ -96,7 +100,7 @@ pub(super) fn parse(
             .filter(|v| is_concrete_semver_like(v))
             .map(String::from);
 
-        record_js_entry(
+        if !record_js_entry(
             path,
             ParsedJsEntry {
                 name,
@@ -108,6 +112,17 @@ pub(super) fn parse(
             &mut dedup,
             d04_seen,
             out,
+        ) {
+            has_unparseable_entry = true;
+        }
+    }
+
+    if has_unparseable_entry {
+        push_unparseable_d03(
+            out,
+            Ecosystem::Npm,
+            path,
+            format!("Unrecognized or malformed yarn.lock in {path}"),
         );
     }
 
@@ -208,8 +223,12 @@ fn parse_yarn_entries(content: &str, is_berry: bool) -> (Vec<YarnEntry>, bool, b
                     continue;
                 };
                 match key {
-                    "version" => entry.version = Some(strip_quotes(val).to_string()),
-                    "resolution" => entry.resolution = Some(strip_quotes(val).to_string()),
+                    "version" => {
+                        set_checked_field(&mut entry.version, val, &mut has_invalid_line);
+                    }
+                    "resolution" => {
+                        set_checked_field(&mut entry.resolution, val, &mut has_invalid_line);
+                    }
                     "dependencies" | "optionalDependencies" => sub = YarnSubSection::Deps,
                     "devDependencies" => sub = YarnSubSection::DevDeps,
                     _ => {}
@@ -220,8 +239,10 @@ fn parse_yarn_entries(content: &str, is_berry: bool) -> (Vec<YarnEntry>, bool, b
                 // Other v1 subsection header (e.g., peerDependencies).
             } else if let Some((key, val)) = split_v1_field(trimmed) {
                 match key {
-                    "version" => set_v1_field(&mut entry.version, val, &mut has_invalid_line),
-                    "resolved" => set_v1_field(&mut entry.resolved, val, &mut has_invalid_line),
+                    "version" => set_checked_field(&mut entry.version, val, &mut has_invalid_line),
+                    "resolved" => {
+                        set_checked_field(&mut entry.resolved, val, &mut has_invalid_line);
+                    }
                     _ => {
                         if has_unclosed_quote(val) {
                             has_invalid_line = true;
@@ -233,23 +254,25 @@ fn parse_yarn_entries(content: &str, is_berry: bool) -> (Vec<YarnEntry>, bool, b
             }
         } else if indent >= 4 && sub != YarnSubSection::None {
             let dep_pair = if is_berry {
-                parse_checked_yaml_kv(trimmed)
+                parse_checked_yaml_kv(trimmed).filter(|(k, v)| !k.is_empty() && !v.is_empty())
             } else {
                 split_v1_dep(trimmed)
             };
-            if let Some((dep_key, dep_val)) = dep_pair {
-                let target = if sub == YarnSubSection::DevDeps {
-                    &mut entry.dev_deps
-                } else {
-                    &mut entry.deps
-                };
-                let name = strip_quotes(dep_key);
-                if !name.is_empty() {
-                    target.push(name.to_string());
-                }
-                if let Some(real) = extract_npm_alias_name(strip_quotes(dep_val)) {
-                    target.push(real);
-                }
+            let Some((dep_key, dep_val)) = dep_pair else {
+                has_invalid_line = true;
+                continue;
+            };
+            let target = if sub == YarnSubSection::DevDeps {
+                &mut entry.dev_deps
+            } else {
+                &mut entry.deps
+            };
+            let name = strip_quotes(dep_key);
+            if !name.is_empty() {
+                target.push(name.to_string());
+            }
+            if let Some(real) = extract_npm_alias_name(strip_quotes(dep_val)) {
+                target.push(real);
             }
         }
     }
@@ -274,11 +297,12 @@ fn split_v1_field(trimmed: &str) -> Option<(&str, &str)> {
     Some((key, val))
 }
 
-fn set_v1_field(slot: &mut Option<String>, val: &str, has_invalid: &mut bool) {
-    if has_unclosed_quote(val) {
+fn set_checked_field(slot: &mut Option<String>, val: &str, has_invalid: &mut bool) {
+    let cleaned = strip_quotes(val);
+    if has_unclosed_quote(val) || cleaned.is_empty() {
         *has_invalid = true;
     } else {
-        *slot = Some(strip_quotes(val).to_string());
+        *slot = Some(cleaned.to_string());
     }
 }
 
@@ -293,15 +317,23 @@ fn parse_header_specifiers(header: &str) -> Vec<String> {
 }
 
 fn split_v1_dep(trimmed: &str) -> Option<(&str, &str)> {
-    if let Some(rest) = trimmed.strip_prefix('"') {
+    let (key, val) = if let Some(rest) = trimmed.strip_prefix('"') {
         let close = rest.find('"')?;
         let key = &rest[..close];
-        let val = rest[close + 1..].trim();
-        return Some((key, val));
+        let after = &rest[close + 1..];
+        if !after.starts_with(char::is_whitespace) {
+            return None;
+        }
+        (key, after.trim())
+    } else {
+        let mut parts = trimmed.splitn(2, char::is_whitespace);
+        let key = parts.next()?.trim();
+        let val = parts.next()?.trim();
+        (key, val)
+    };
+    if key.is_empty() || val.is_empty() || has_unclosed_quote(val) {
+        return None;
     }
-    let mut parts = trimmed.splitn(2, char::is_whitespace);
-    let key = parts.next()?.trim();
-    let val = parts.next().unwrap_or("").trim();
     Some((key, val))
 }
 
@@ -323,7 +355,8 @@ fn entry_package_name(entry: &YarnEntry) -> Option<String> {
 }
 
 fn is_berry_workspace_resolution(res: &str) -> bool {
-    split_npm_name_and_spec(res).is_some_and(|(_, locator)| locator.starts_with("workspace:"))
+    split_npm_name_and_spec(res)
+        .is_some_and(|(_, locator)| starts_with_ignore_ascii_case(locator, "workspace:"))
 }
 
 fn is_local_yarn_entry(entry: &YarnEntry, is_berry: bool) -> bool {
@@ -341,40 +374,83 @@ fn is_local_yarn_entry(entry: &YarnEntry, is_berry: bool) -> bool {
         && entry
             .resolved
             .as_deref()
-            .is_none_or(|u| u.starts_with("file:"))
+            .is_none_or(|u| starts_with_ignore_ascii_case(u, "file:"))
     {
         return true;
     }
     entry
         .resolved
         .as_deref()
-        .is_some_and(|u| u.starts_with("file:"))
+        .is_some_and(|u| starts_with_ignore_ascii_case(u, "file:"))
 }
 
-fn is_remote_patch_ref(patch_ref: &str) -> bool {
-    let lower = patch_ref.trim().to_ascii_lowercase();
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("git+")
-        || lower.starts_with("git://")
-        || lower.starts_with("ssh://")
+fn percent_decode(input: &str) -> String {
+    let mut cur = input.to_string();
+    for _ in 0..4 {
+        let bytes = cur.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        let mut changed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                )
+            {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                changed = true;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        if !changed {
+            break;
+        }
+        cur = String::from_utf8_lossy(&out).into_owned();
+    }
+    cur
+}
+
+fn is_allowed_berry_patch_ref(patch_ref: &str) -> bool {
+    let decoded = percent_decode(patch_ref);
+    let mut s = decoded.trim();
+    while let Some(rest) = strip_prefix_ignore_ascii_case(s, "optional!") {
+        s = rest.trim();
+    }
+    if s.is_empty()
+        || s.contains("://")
+        || s.starts_with("//")
+        || starts_with_ignore_ascii_case(s, "git+")
+    {
+        return false;
+    }
+    s.starts_with("~/")
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with("builtin<")
+        || s.starts_with("~builtin<")
+        || !s.contains(':')
 }
 
 fn is_standard_berry_locator(locator: &str) -> bool {
-    if locator.starts_with("npm:") {
+    if starts_with_ignore_ascii_case(locator, "npm:") {
         return true;
     }
-    if let Some(rest) = locator.strip_prefix("patch:") {
-        let (inner, patch_ref) = match rest.split_once('#') {
-            Some((a, b)) => (a, Some(b)),
-            None => (rest, None),
+    if let Some(rest) = strip_prefix_ignore_ascii_case(locator, "patch:") {
+        let Some((inner, patch_ref)) = rest.split_once('#') else {
+            return false;
         };
-        if patch_ref.is_some_and(|r| r.split('&').any(is_remote_patch_ref)) {
+        let patch_paths = patch_ref.split("::").next().unwrap_or(patch_ref);
+        if !patch_paths.split('&').all(is_allowed_berry_patch_ref) {
             return false;
         }
         if let Some((_, inner_spec)) = split_npm_name_and_spec(inner) {
-            let lower = inner_spec.to_ascii_lowercase();
-            return lower.starts_with("npm:") || lower.starts_with("npm%3a");
+            let decoded_inner = percent_decode(inner_spec);
+            return starts_with_ignore_ascii_case(&decoded_inner, "npm:");
         }
         return false;
     }
