@@ -1668,6 +1668,45 @@ fn policy_cascade_profiles_fleet_skip_and_config_errors() {
             2,
         );
     }
+
+    // Repo-local .asept.toml and .aseptignore must reject symlinks & dangling symlinks (exit 2),
+    // while global ASEPT_CONFIG remains symlink-friendly (dotfiles).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let ext_target = cfg_dir.path().join("ext-local.toml");
+        fs::write(&ext_target, "mode = \"observe\"\n").unwrap();
+        let dangling_target = cfg_dir.path().join("nonexistent-symlink-target");
+
+        for (name, target) in [
+            (".asept.toml", ext_target.as_path()),
+            (".asept.toml", dangling_target.as_path()),
+            (".aseptignore", ext_target.as_path()),
+            (".aseptignore", dangling_target.as_path()),
+        ] {
+            let sym_repo = make_repo("local-cfg-symlink", &[("Cargo.lock", &lock)]);
+            symlink(target, sym_repo.path().join(name)).expect("create local config symlink");
+            run_env_expect(
+                &["check", sym_repo.path().to_str().unwrap()],
+                &server,
+                &cache,
+                &[("ASEPT_CONFIG", "")],
+                2,
+            );
+        }
+
+        let linked_global = cfg_dir.path().join("linked-policy.toml");
+        symlink(&global_cfg, &linked_global).expect("create global config symlink");
+        let out_linked = run_env_expect(
+            &["check", repo_b.to_str().unwrap(), "--json"],
+            &server,
+            &cache,
+            &[("ASEPT_CONFIG", linked_global.to_str().unwrap())],
+            0,
+        );
+        assert_eq!(first_repo_findings(&out_linked)[0]["status"], "observe");
+    }
 }
 
 // Guards expiring [[waive]] semantics: active on exact boundary (exit 0, status "waived"), expired fails closed (exit 1, status "expired-waiver") even under observe mode or ratchet, and invalid dates/blank reasons/match-all waivers fail with exit 2.
@@ -3469,6 +3508,142 @@ fn discovery_deleted_lockfile_and_symlink_fail_closed() {
             "bad\u{FFFD}dir/Cargo.lock",
         );
     }
+
+    // 7. Staged typechange (`T`: regular file -> symlink) must emit D03 [unparseable-lockfile].
+    let typechange_repo = make_repo(
+        "staged-typechange",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0\"\n",
+            ),
+            ("Cargo.lock", &cargo_lock(&[("serde", "1.0.210")])),
+        ],
+    );
+    let tc_hash = Command::new("git")
+        .arg("-C")
+        .arg(typechange_repo.path())
+        .args(["hash-object", "-w", blob_path.to_str().expect("utf8 path")])
+        .output()
+        .expect("git hash-object");
+    assert!(tc_hash.status.success(), "git hash-object failed");
+    let tc_oid = String::from_utf8_lossy(&tc_hash.stdout).trim().to_string();
+    git(
+        typechange_repo.path(),
+        &[
+            "update-index",
+            "--cacheinfo",
+            &format!("120000,{tc_oid},Cargo.lock"),
+        ],
+    );
+    assert_d03_at(
+        &check_staged_findings(typechange_repo.path(), &server, &cache, true, 1),
+        "unparseable-lockfile",
+        "Cargo.lock",
+    );
+
+    // 8. Staged lockfile deletion (`D`) triggers D03 [unlocked-manifest]; deleting both lockfile
+    // and manifest succeeds cleanly (exit 0).
+    let del_lock_repo = make_repo(
+        "staged-del-lock",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0\"\n",
+            ),
+            ("Cargo.lock", &cargo_lock(&[("serde", "1.0.210")])),
+        ],
+    );
+    git(del_lock_repo.path(), &["rm", "-q", "Cargo.lock"]);
+    assert_d03_at(
+        &check_staged_findings(del_lock_repo.path(), &server, &cache, true, 1),
+        "unlocked-manifest",
+        "Cargo.toml",
+    );
+    git(del_lock_repo.path(), &["rm", "-q", "Cargo.toml"]);
+    assert!(check_staged_findings(del_lock_repo.path(), &server, &cache, true, 0).is_empty());
+
+    // 9. Staged `git mv Cargo.lock moved.txt` with diff.renames=true must not hide deletion (`--no-renames`).
+    let mv_lock_repo = make_repo(
+        "staged-mv-lock",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1.0\"\n",
+            ),
+            ("Cargo.lock", &cargo_lock(&[("serde", "1.0.210")])),
+        ],
+    );
+    git(mv_lock_repo.path(), &["config", "diff.renames", "true"]);
+    git(mv_lock_repo.path(), &["mv", "Cargo.lock", "moved.txt"]);
+    assert_d03_at(
+        &check_staged_findings(mv_lock_repo.path(), &server, &cache, true, 1),
+        "unlocked-manifest",
+        "Cargo.toml",
+    );
+
+    // 10. Monorepo: staged deletion of sub/package-lock.json flags sub/package.json without
+    // pulling in unrelated other/package.json.
+    let mono_repo = make_repo(
+        "staged-del-monorepo",
+        &[
+            (
+                "sub/package.json",
+                r#"{"name":"sub","dependencies":{"lodash":"^4.17.21"}}"#,
+            ),
+            (
+                "sub/package-lock.json",
+                r#"{"name":"sub","lockfileVersion":3,"packages":{"":{"dependencies":{"lodash":"^4.17.21"}},"node_modules/lodash":{"version":"4.17.21"}}}"#,
+            ),
+            (
+                "other/package.json",
+                r#"{"name":"other","dependencies":{"chalk":"^5.0.0"}}"#,
+            ),
+        ],
+    );
+    git(mono_repo.path(), &["rm", "-q", "sub/package-lock.json"]);
+    let mono_findings = check_staged_findings(mono_repo.path(), &server, &cache, true, 1);
+    assert_d03_at(&mono_findings, "unlocked-manifest", "sub/package.json");
+    assert!(
+        !mono_findings
+            .iter()
+            .any(|f| f["manifest_path"] == "other/package.json"),
+        "unrelated other/package.json should not be pulled in: {mono_findings:?}"
+    );
+
+    // 11. Staged lockfile deletion respects manifest affinity and sibling-only scope:
+    // deleting pyproject.toml+uv.lock must not pull untouched Pipfile; deleting root go.mod+go.sum
+    // must not pull untouched sub/go.mod into OSV.
+    let affinity_repo = make_repo(
+        "staged-del-affinity",
+        &[
+            (
+                "pyproject.toml",
+                "[project]\nname = \"demo\"\ndependencies = [\"requests>=2.0\"]\n",
+            ),
+            (
+                "uv.lock",
+                "version = 1\n\n[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+            ),
+            ("Pipfile", "[packages]\nflask = \"*\"\n"),
+            (
+                "go.mod",
+                "module example.com/root\nrequire example.com/r v1.0.0\n",
+            ),
+            ("go.sum", "example.com/r v1.0.0 h1:abc=\n"),
+            (
+                "sub/go.mod",
+                "module example.com/sub\nrequire example.com/subonly v1.0.0\n",
+            ),
+            ("sub/go.sum", "example.com/subonly v1.0.0 h1:abc=\n"),
+        ],
+    );
+    git(
+        affinity_repo.path(),
+        &["rm", "-q", "pyproject.toml", "uv.lock", "go.mod", "go.sum"],
+    );
+    assert!(check_staged_findings(affinity_repo.path(), &server, &cache, true, 0).is_empty());
+    assert_no_osv_query(&server, "example.com/subonly");
 }
 
 // Guards fail-closed parser validation on malformed yarn.lock, pnpm-lock.yaml, go.mod, and go.sum alongside clean authentic edge cases.

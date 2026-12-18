@@ -1,5 +1,6 @@
 use crate::ir::AseptError;
 use crate::policy::{GlobalPolicy, Policy};
+use crate::store::read_regular_text_if_exists;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -18,8 +19,41 @@ pub struct SurfaceFiles {
 const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv"];
 const FLEET_IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv", ".worktrees"];
 
+const LOCK_TO_MANIFESTS: &[(&[&str], &[&str], bool)] = &[
+    (&["Cargo.lock"], &["Cargo.toml"], true),
+    (
+        &[
+            "package-lock.json",
+            "pnpm-lock.yaml",
+            "yarn.lock",
+            "bun.lock",
+        ],
+        &["package.json"],
+        true,
+    ),
+    (&["uv.lock", "poetry.lock"], &["pyproject.toml"], true),
+    (&["Pipfile.lock"], &["Pipfile"], false),
+    (&["go.sum"], &["go.mod"], false),
+];
+
 fn file_name(path: &str) -> Option<&str> {
     Path::new(path).file_name().and_then(|s| s.to_str())
+}
+
+fn parent_dir_str(path: &str) -> String {
+    Path::new(path)
+        .parent()
+        .and_then(|d| d.to_str())
+        .unwrap_or("")
+        .to_string()
+}
+
+fn lockfile_manifests(rel_path: &str) -> Option<(&'static [&'static str], bool)> {
+    let name = file_name(rel_path)?;
+    LOCK_TO_MANIFESTS
+        .iter()
+        .find(|(locks, _, _)| locks.contains(&name))
+        .map(|(_, manifests, subtree)| (*manifests, *subtree))
 }
 
 fn is_surface_path(rel_path: &str) -> bool {
@@ -64,9 +98,7 @@ fn has_ignored_component(rel_path: &str) -> bool {
 fn load_ignore_set(root: &Path) -> Result<GlobSet, AseptError> {
     let path = root.join(".aseptignore");
     let mut builder = GlobSetBuilder::new();
-    if path.exists() {
-        let raw = fs::read_to_string(&path)
-            .map_err(|e| AseptError::Io(format!("read {}: {e}", path.display())))?;
+    if let Some(raw) = read_regular_text_if_exists(&path)? {
         for line in raw.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -138,6 +170,34 @@ fn git_null_paths(repo_root: &Path, args: &[&str]) -> Result<Vec<GitPath>, Asept
         .filter(|slice| !slice.is_empty())
         .map(GitPath::from_bytes)
         .collect())
+}
+
+fn git_staged_changes(repo_root: &Path) -> Result<Vec<(u8, GitPath)>, AseptError> {
+    let stdout = run_git(
+        repo_root,
+        &[
+            "diff",
+            "--cached",
+            "--name-status",
+            "--no-renames",
+            "--diff-filter=AMTD",
+            "-z",
+        ],
+    )?;
+    let mut parts = stdout.split(|&b| b == 0);
+    let mut out = Vec::new();
+    while let Some(status) = parts.next() {
+        if status.is_empty() {
+            break;
+        }
+        let Some(path) = parts.next() else {
+            break;
+        };
+        if !path.is_empty() {
+            out.push((status[0], GitPath::from_bytes(path)));
+        }
+    }
+    Ok(out)
 }
 
 fn git_staged_index_entries(
@@ -318,13 +378,7 @@ fn load_staged_companion_manifests(
         let lock_dirs: Vec<String> = files
             .keys()
             .filter(|p| file_name(p).is_some_and(|n| lock_names.contains(&n)))
-            .map(|p| {
-                Path::new(p)
-                    .parent()
-                    .and_then(|d| d.to_str())
-                    .unwrap_or("")
-                    .to_string()
-            })
+            .map(|p| parent_dir_str(p))
             .collect();
         if lock_dirs.is_empty() {
             continue;
@@ -354,30 +408,56 @@ fn load_staged_companion_manifests(
     }
 }
 
+fn load_staged_surface_file(
+    repo_root: &Path,
+    rel: String,
+    tracked_paths: &mut HashSet<String>,
+    staged_non_regular: &HashSet<String>,
+    files: &mut BTreeMap<String, String>,
+    unreadable_paths: &mut BTreeMap<String, String>,
+) -> Result<(), AseptError> {
+    if staged_non_regular.contains(&rel) || !tracked_paths.contains(&rel) {
+        tracked_paths.insert(rel.clone());
+        unreadable_paths.insert(
+            rel,
+            "Unreadable staged surface file (not a regular file: symlink or special index entry)"
+                .to_string(),
+        );
+        return Ok(());
+    }
+    let raw = git_show_staged_bytes(repo_root, &rel)?;
+    match decode_surface_bytes(&raw) {
+        Ok(content) => {
+            files.insert(rel, content);
+        }
+        Err(reason) => {
+            unreadable_paths.insert(rel, format!("Unreadable staged surface file ({reason})"));
+        }
+    }
+    Ok(())
+}
+
 pub fn discover_repo_surface(repo_root: &Path, staged: bool) -> Result<SurfaceFiles, AseptError> {
     let ignore = load_ignore_set(repo_root)?;
 
     if staged {
-        let staged_paths = git_null_paths(
-            repo_root,
-            &[
-                "diff",
-                "--cached",
-                "--name-only",
-                "--diff-filter=ACMR",
-                "-z",
-            ],
-        )?;
-        let relevant: Vec<GitPath> = staged_paths
-            .into_iter()
-            .filter(|p| {
-                !has_ignored_component(&p.rel)
-                    && !ignore.is_match(&p.rel)
-                    && is_surface_path(&p.rel)
-            })
-            .collect();
+        let staged_changes = git_staged_changes(repo_root)?;
+        let mut relevant = Vec::new();
+        let mut deleted_locks = Vec::new();
+        for (status, entry) in staged_changes {
+            if has_ignored_component(&entry.rel) || ignore.is_match(&entry.rel) {
+                continue;
+            }
+            if status == b'D' {
+                if let Some((manifests, subtree)) = lockfile_manifests(&entry.rel) {
+                    deleted_locks.push((parent_dir_str(&entry.rel), manifests, subtree));
+                }
+            } else if is_surface_path(&entry.rel) {
+                relevant.push(entry);
+            }
+        }
 
-        if relevant.is_empty() {
+        if relevant.is_empty() && deleted_locks.is_empty() {
             return Ok(SurfaceFiles::default());
         }
 
@@ -385,34 +465,55 @@ pub fn discover_repo_surface(repo_root: &Path, staged: bool) -> Result<SurfaceFi
         let mut files = BTreeMap::new();
         let mut unreadable_paths = BTreeMap::new();
         for entry in relevant {
-            let rel = entry.rel;
             if !entry.valid_utf8 {
-                tracked_paths.insert(rel.clone());
+                tracked_paths.insert(entry.rel.clone());
                 unreadable_paths.insert(
-                    rel,
+                    entry.rel,
                     "Unreadable staged surface file (non-UTF-8 path in Git index)".to_string(),
                 );
                 continue;
             }
-            if staged_non_regular.contains(&rel) || !tracked_paths.contains(&rel) {
-                tracked_paths.insert(rel.clone());
-                unreadable_paths.insert(
+            load_staged_surface_file(
+                repo_root,
+                entry.rel,
+                &mut tracked_paths,
+                &staged_non_regular,
+                &mut files,
+                &mut unreadable_paths,
+            )?;
+        }
+
+        for (lock_dir, manifest_names, subtree) in deleted_locks {
+            let prefix = format!("{lock_dir}/");
+            let hits: Vec<String> = staged_non_regular
+                .iter()
+                .chain(tracked_paths.iter())
+                .filter(|p| {
+                    !files.contains_key(*p)
+                        && !unreadable_paths.contains_key(*p)
+                        && file_name(p).is_some_and(|n| manifest_names.contains(&n))
+                        && if subtree {
+                            lock_dir.is_empty() || p.starts_with(&prefix)
+                        } else {
+                            parent_dir_str(p) == lock_dir
+                        }
+                })
+                .cloned()
+                .collect();
+            for rel in hits {
+                load_staged_surface_file(
+                    repo_root,
                     rel,
-                    "Unreadable staged surface file (not a regular file: symlink or special index entry)"
-                        .to_string(),
-                );
-                continue;
+                    &mut tracked_paths,
+                    &staged_non_regular,
+                    &mut files,
+                    &mut unreadable_paths,
+                )?;
             }
-            let raw = git_show_staged_bytes(repo_root, &rel)?;
-            match decode_surface_bytes(&raw) {
-                Ok(content) => {
-                    files.insert(rel, content);
-                }
-                Err(reason) => {
-                    unreadable_paths
-                        .insert(rel, format!("Unreadable staged surface file ({reason})"));
-                }
-            }
+        }
+
+        if files.is_empty() && unreadable_paths.is_empty() {
+            return Ok(SurfaceFiles::default());
         }
 
         let mut scope_only_paths = HashSet::new();

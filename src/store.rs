@@ -22,6 +22,15 @@ pub fn check_regular_file(path: &Path) -> Result<bool, AseptError> {
     }
 }
 
+pub fn read_regular_text_if_exists(path: &Path) -> Result<Option<String>, AseptError> {
+    if !check_regular_file(path)? {
+        return Ok(None);
+    }
+    fs::read_to_string(path)
+        .map(Some)
+        .map_err(|e| AseptError::Io(format!("read {}: {e}", path.display())))
+}
+
 pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), AseptError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)

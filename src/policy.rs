@@ -1,5 +1,7 @@
 use crate::ir::{AseptError, Ecosystem, Fingerprint, RuleId, Scope, UtcDate};
-use crate::store::{canonical_slash_path, resolve_home_dir, resolve_xdg_dir};
+use crate::store::{
+    canonical_slash_path, read_regular_text_if_exists, resolve_home_dir, resolve_xdg_dir,
+};
 use globset::{Glob, GlobMatcher};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -485,8 +487,8 @@ fn load_global_config() -> Result<GlobalConfigFile, AseptError> {
 
 fn load_local_config(repo_root: &Path) -> Result<LocalConfigFile, AseptError> {
     let path = repo_root.join(".asept.toml");
-    if !path.exists() {
+    let Some(raw) = read_regular_text_if_exists(&path)? else {
         return Ok(LocalConfigFile::default());
-    }
-    read_toml_file(&path)
+    };
+    toml::from_str(&raw).map_err(|e| AseptError::Config(format!("invalid {}: {e}", path.display())))
 }

@@ -244,7 +244,7 @@ fn module_dag_is_strictly_one_way() {
         ("store", &["ir"][..]),
         ("policy", &["ir", "store"][..]),
         ("ratchet", &["ir", "store"][..]),
-        ("discover", &["ir", "policy"][..]),
+        ("discover", &["ir", "policy", "store"][..]),
         ("parsers", &["ir", "parsers"][..]),
         ("osv", &["ir", "store"][..]),
         (

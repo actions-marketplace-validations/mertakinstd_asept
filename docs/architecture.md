@@ -10,7 +10,7 @@ All internal modules remain private behind `src/lib.rs`, which exports only the 
 | --- | --- | --- | --- |
 | `L0` | `ir` | none | Pure data types (zero I/O): `UtcDate`, `Ecosystem`, `Scope`, `Dependency`, `RuleId`, `Severity`, `FindingStatus`, `Fingerprint`, `LocalFinding`, `Finding`, `Warning`, `RepoReport`, `CheckReport`, `SealReport`, `AseptError` |
 | `L1` | `store`, `policy`, `ratchet` | `store`: `L0`; `policy`, `ratchet`: `L0`, `store` | Shared atomic write / XDG dir / canonical path primitives, global-to-local `policy.toml` / `.asept.toml` cascade (`[[profile]]`, expiring `[[waive]]`, `today_utc()`), and central/local ratchet loading and atomic sealing |
-| `L2` | `discover`, `parsers` (`rust`, `js`, `python`, `go`, `actions`) | `discover`: `L0`, `policy`; `parsers`: `L0` | Git-tracked / staged / fleet repository discovery (`.aseptignore`, global/profile/repo `skip_if_file`, ignored build/vendor dirs) and ecosystem manifest/lockfile/workflow parsing |
+| `L2` | `discover`, `parsers` (`rust`, `js`, `python`, `go`, `actions`) | `discover`: `L0`, `policy`, `store`; `parsers`: `L0` | Git-tracked / staged / fleet repository discovery (`.aseptignore`, global/profile/repo `skip_if_file`, ignored build/vendor dirs) and ecosystem manifest/lockfile/workflow parsing |
 | `L3` | `osv` | `L0`, `store` | Keyless OSV.dev HTTP client (`POST /v1/querybatch`, `GET /v1/vulns/{id}`), 2-layer disk cache, retry backoff, per-key stale ages, and stale-cache/offline handling |
 | `L4` | `engine` | `L0`, `L1` (`policy`, `ratchet`), `L2`, `L3` | Linear pipeline: `discover -> parse -> fleet-deduplicated osv -> D01..D04 -> D02 triage + waivers + policy/ratchet -> CheckReport / SealReport` |
 | `L5` | `output` | `L0` | Quiet-by-default human output, `schema: 1` JSON output, seal summary output, and unconditional `stderr` warning emission |
@@ -47,7 +47,7 @@ asept --version | -V
 ```
 
 - `PATH` defaults to `.` (current working directory). For single-repo `check` and `seal`, `PATH` is resolved to the enclosing Git repository root (`git rev-parse --show-toplevel`) so subdirectory invocations consistently load root policy, `.aseptignore`, and central/local ratchets.
-- `--staged` inspects only Git-staged dependency/workflow files (`git diff --cached --name-only --diff-filter=ACMR -z`). If none are staged, exits `0` immediately with zero file reads and zero network calls.
+- `--staged` inspects Git-staged dependency/workflow changes (`git diff --cached --name-status --no-renames --diff-filter=AMTD -z`), catching additions, edits, symlink/submodule typechanges (`T`), renames (`D`+`A`), and deleted lockfiles (`D`, loading tracked subtree manifests from the index for `D03`). If no relevant surfaces are affected, exits `0` immediately with zero file reads and zero network calls.
 - `--fleet` traverses subdirectories under `PATH` for Git repositories, skipping `.git/`, `target/`, `node_modules/`, `.venv/`, `.worktrees/`, `.aseptignore` matches, and repos containing a `skip_if_file` marker (from global config, fleet root `.asept.toml`, matching `[[profile]]`, or repo `.asept.toml`). Fleet checks deduplicate OSV queries across all repositories sharing the same `cache_ttl_hours` while preserving exact per-repository `stale-cache` warnings.
 - `--json` emits `schema: 1` JSON to `stdout`.
 - `--offline` disables all outbound HTTP requests and evaluates strictly from local cache.
