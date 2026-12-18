@@ -32,8 +32,7 @@ pub fn parse_surface(
 }
 
 fn infer_ecosystem(path: &str) -> Ecosystem {
-    let normalized = path.replace('\\', "/");
-    if normalized.starts_with(".github/workflows/") {
+    if actions::is_actions_path(path) {
         return Ecosystem::GitHubActions;
     }
     match Path::new(path).file_name().and_then(|s| s.to_str()) {

@@ -76,6 +76,8 @@ fn is_surface_path(rel_path: &str) -> bool {
             | "pyproject.toml"
             | "go.mod"
             | "go.sum"
+            | "action.yml"
+            | "action.yaml"
     ) || (name.starts_with("requirements") && name.ends_with(".txt"))
     {
         return true;

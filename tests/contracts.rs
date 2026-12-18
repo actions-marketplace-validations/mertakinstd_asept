@@ -898,6 +898,7 @@ fn go_surface_mod_require_missing_sum_and_url_replace() {
 #[test]
 fn github_actions_surface_unpinned_tag_sha_osv_commit_and_local_skip() {
     let sha = "0123456789abcdef0123456789abcdef01234567";
+    let digest64 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
     let server = MockOsvServer::start();
     server.add_commit_vuln(
         sha,
@@ -917,7 +918,7 @@ fn github_actions_surface_unpinned_tag_sha_osv_commit_and_local_skip() {
         &[(
             ".github/workflows/ci.yml",
             &format!(
-                "name: CI\non: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          echo \"uses: fake/ignored@v1\"\n          uses: fake/also-ignored@v2\n      - uses: actions/checkout@v4 # mutable tag\n      - uses: actions/checkout@v4\n      - uses: \"actions/setup-node@{sha}\"\n      - uses: ./local-action\n      - uses: docker://alpine:3.19\n      - uses: org/repo@${{{{ inputs.ref }}}}\n"
+                "name: CI\non: push\nenv: {{ RUSTFLAGS: \"-D warnings\", uses: \"not/an-action@v1\" }}\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: |\n          echo \"uses: fake/ignored@v1\"\n          uses: fake/also-ignored@v2\n      - uses: actions/checkout@v4 # mutable tag\n      - uses: actions/checkout@v4\n      - uses: \"actions/setup-node@{sha}\"\n      - uses: ./local-action\n      - uses: docker://alpine:3.19\n      - uses: docker://alpine@sha256:not64hex\n      - uses: docker://alpine@sha256:{digest64}\n      - uses: org/repo@${{{{ inputs.ref }}}}\n      - {{ \"uses\": \"evil/flow@v1\" }}\n      - \"uses\": \"evil/quoted@main\"\n      - uses:\n          evil/multi@v2\n  call:\n    uses: org/reusable/.github/workflows/ci.yml@main\n"
             ),
         )],
     );
@@ -935,14 +936,22 @@ fn github_actions_surface_unpinned_tag_sha_osv_commit_and_local_skip() {
             .count(),
         1
     );
-    assert!(findings.iter().any(|f| f["rule"] == "D04"
-        && f["advisory"] == "unpinned-action"
-        && f["package"] == "docker://alpine:3.19"));
-    assert!(
-        findings
-            .iter()
-            .any(|f| f["rule"] == "D04" && f["package"] == "org/repo")
-    );
+    for pkg in [
+        "docker://alpine:3.19",
+        "docker://alpine@sha256:not64hex",
+        "org/repo",
+        "evil/flow",
+        "evil/quoted",
+        "evil/multi",
+        "org/reusable",
+    ] {
+        assert!(
+            findings.iter().any(|f| f["rule"] == "D04"
+                && f["advisory"] == "unpinned-action"
+                && f["package"] == pkg),
+            "expected D04 unpinned-action for {pkg}, got {findings:?}"
+        );
+    }
     assert!(
         !findings
             .iter()
@@ -953,14 +962,126 @@ fn github_actions_surface_unpinned_tag_sha_osv_commit_and_local_skip() {
         (&setup["advisory"], &setup["scope"], &setup["status"]),
         (&json!("GHSA-act-0001"), &json!("ci"), &json!("blocking"))
     );
-    for skipped in ["local-action", "fake/"] {
+    for skipped in [
+        "local-action",
+        "fake/",
+        "not/an-action",
+        &format!("docker://alpine@sha256:{digest64}"),
+    ] {
         assert!(
             !findings
                 .iter()
-                .any(|f| f["package"].as_str().unwrap_or("").contains(skipped))
+                .any(|f| f["package"].as_str().unwrap_or("").contains(skipped)),
+            "unexpected finding for {skipped}: {findings:?}"
         );
     }
     assert_no_osv_query(&server, "inputs.ref");
+
+    // YAML anchor/alias -> fail-closed D03 unparseable-lockfile.
+    let alias_repo = make_repo(
+        "act-alias",
+        &[(
+            ".github/workflows/alias.yml",
+            "x: &a\n  uses: actions/checkout@v4\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - *a\n",
+        )],
+    );
+    assert_d03(
+        &check_findings(alias_repo.path(), &server, &cache, 1),
+        "unparseable-lockfile",
+    );
+
+    // Malformed YAML -> fail-closed D03 unparseable-lockfile.
+    let bad_repo = make_repo(
+        "act-malformed",
+        &[(".github/workflows/bad.yml", "jobs: [unclosed\n")],
+    );
+    assert_d03(
+        &check_findings(bad_repo.path(), &server, &cache, 1),
+        "unparseable-lockfile",
+    );
+
+    // Composite and Docker action.yml / action.yaml discovery + parsing (B4).
+    let comp_repo = make_repo(
+        "act-composite",
+        &[
+            (
+                "action.yml",
+                &format!(
+                    "name: Composite\nruns:\n  using: composite\n  steps:\n    - uses: evil/composite@v1\n    - uses: actions/setup-node@{sha}\n    - uses: ./nested\n"
+                ),
+            ),
+            (
+                ".github/actions/docker-unpinned/action.yaml",
+                "name: Docker\nruns:\n  using: docker\n  image: DOCKER://alpine:3.19\n",
+            ),
+            (
+                ".github/actions/docker-ok/action.yml",
+                &format!(
+                    "name: DockerOk\nruns:\n  using: docker\n  image: docker://alpine@sha256:{digest64}\n"
+                ),
+            ),
+            (
+                ".github/actions/dockerfile-ok/action.yml",
+                "name: Dockerfile\nruns:\n  using: docker\n  image: Dockerfile\n",
+            ),
+        ],
+    );
+    let comp_f = check_findings(comp_repo.path(), &server, &cache, 1);
+    assert!(comp_f.iter().any(|f| f["rule"] == "D04"
+        && f["package"] == "evil/composite"
+        && f["manifest_path"] == "action.yml"));
+    assert!(comp_f.iter().any(|f| f["rule"] == "D04"
+        && f["package"] == "DOCKER://alpine:3.19"
+        && f["manifest_path"] == ".github/actions/docker-unpinned/action.yaml"));
+    assert_d01(&comp_f, "actions/setup-node", "ci", "blocking");
+    assert!(!comp_f.iter().any(|f| {
+        f["package"] == "Dockerfile"
+            || f["package"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&format!("@sha256:{digest64}"))
+    }));
+
+    // Case-insensitive YAML keys in workflow and action.yml (`Jobs`/`Steps`/`Uses`/`Runs`/`Image`).
+    let upper_repo = make_repo(
+        "act-uppercase-keys",
+        &[
+            (
+                ".github/workflows/upper.yml",
+                "Jobs:\n  Build:\n    Steps:\n      - Uses: evil/upper-wf@v1\n",
+            ),
+            (
+                "action.yml",
+                "Runs:\n  Using: docker\n  Image: docker://alpine:3.19\n",
+            ),
+        ],
+    );
+    let upper_f = check_findings(upper_repo.path(), &server, &cache, 1);
+    for pkg in ["evil/upper-wf", "docker://alpine:3.19"] {
+        assert!(
+            upper_f.iter().any(|f| f["rule"] == "D04"
+                && f["advisory"] == "unpinned-action"
+                && f["package"] == pkg),
+            "expected D04 unpinned-action for {pkg}, got {upper_f:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let sym_act = make_repo("act-sym", &[("real.yml", "name: x\n")]);
+        std::os::unix::fs::symlink(
+            sym_act.path().join("real.yml"),
+            sym_act.path().join("action.yml"),
+        )
+        .unwrap();
+        git(sym_act.path(), &["add", "action.yml"]);
+        git(sym_act.path(), &["commit", "-m", "symlink action"]);
+        let sf = check_findings(sym_act.path(), &server, &cache, 1);
+        assert!(sf.iter().any(|f| f["rule"] == "D03"
+            && f["advisory"] == "unparseable-lockfile"
+            && f["ecosystem"] == "GitHub Actions"
+            && f["manifest_path"] == "action.yml"));
+    }
 }
 
 // Guards 2-layer OSV cache: User-Agent, warm 0-HTTP hit, Layer-1 TTL refresh with Layer-2 hit, modified change refetch, offline/unreachable stale-cache warning, uncached fail-closed exit 2, and 503 retry.

@@ -35,7 +35,7 @@ Asept parses Git-tracked files statically without executing ecosystem toolchains
 - **JavaScript / TypeScript:** Parses `package-lock.json` (v2/v3), `pnpm-lock.yaml` (v6/v9), `yarn.lock` (v1 and Berry), text JSONC `bun.lock` (Bun 1.2+), and `package.json`. Legacy binary `bun.lockb` is not parsed.
 - **Python:** Parses `uv.lock`, `poetry.lock`, `Pipfile.lock`, `Pipfile`, `requirements*.txt`, and `pyproject.toml`. `requirements*.txt` inspects `--index-url`, `--extra-index-url`, and `--find-links` for `D04` but does not recursively follow `-r`/`-c` includes outside `requirements*.txt`.
 - **Go:** Reads `go.mod` and `go.sum` statically without invoking `go list`, evaluating build tags, or walking `vendor/`.
-- **GitHub Actions:** `D04` enforces 40-character hex commit SHAs or Docker `@sha256:` digests on external `uses:` entries; `D01` advisory matching depends on upstream OSV.dev `GitHub Actions` `GIT` commit-range indexing.
+- **GitHub Actions:** Parses `.github/workflows/*.yml|yaml` and `action.yml`/`action.yaml` (`jobs.*.uses`, `jobs.*.steps[*].uses`, `runs.steps[*].uses`, and Docker `runs.image`) via `saphyr-parser` (YAML 1.2). `D04` enforces 40-character hex commit SHAs or 64-character hex Docker `@sha256:` digests; malformed YAML and YAML aliases fail closed with `D03 [unparseable-lockfile]`. `D01` advisory matching depends on upstream OSV.dev `GitHub Actions` `GIT` commit-range indexing.
 
 ## CLI Contract
 
