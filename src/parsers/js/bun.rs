@@ -48,6 +48,13 @@ pub(super) fn parse(
         fail(out, "expected JSON object");
         return;
     };
+    if !matches!(
+        obj.get("lockfileVersion").and_then(Value::as_u64),
+        Some(0 | 1)
+    ) {
+        fail(out, "unsupported or missing lockfileVersion");
+        return;
+    }
     if obj.get("workspaces").is_some_and(|v| !v.is_object()) {
         fail(out, "workspaces must be an object");
         return;
@@ -66,6 +73,7 @@ pub(super) fn parse(
         for ws in workspaces.values().filter_map(Value::as_object) {
             collect_dep_names(ws.get("dependencies"), &mut seeds.runtime);
             collect_dep_names(ws.get("optionalDependencies"), &mut seeds.runtime);
+            collect_dep_names(ws.get("peerDependencies"), &mut seeds.runtime);
             collect_dep_names(ws.get("devDependencies"), &mut seeds.dev);
         }
     }
@@ -169,12 +177,9 @@ fn parse_bun_package_entry(
         None
     };
 
-    let concrete_version = if is_concrete_semver_like(raw_spec) {
-        let ver = raw_spec.split('(').next().unwrap_or(raw_spec).trim();
-        (!ver.is_empty()).then(|| ver.to_string())
-    } else {
-        None
-    };
+    let ver_candidate = raw_spec.split('(').next().unwrap_or(raw_spec).trim();
+    let concrete_version =
+        is_concrete_semver_like(ver_candidate).then(|| ver_candidate.to_string());
 
     Ok(Some(BunEntry {
         name,

@@ -1561,7 +1561,8 @@ fn npm_workspaces_aliases_dev_optional_file_and_d04_dedup() {
     "node_modules/string-width-cjs": { "name": "string-width", "version": "4.2.3", "resolved": "HTTPS://registry.npmjs.org/string-width/-/string-width-4.2.3.tgz" },
     "node_modules/esbuild-linux": { "version": "0.19.0", "devOptional": true, "resolved": "https://registry.npmjs.org/esbuild-linux/-/esbuild-linux-0.19.0.tgz" },
     "node_modules/git-dep": { "version": "1.0.0", "resolved": "GIT+HTTPS://example.com/git-dep.git#abc" },
-    "node_modules/versionless-custom": { "resolved": "HTTPS://evil.example/versionless.tgz" }
+    "node_modules/versionless-custom": { "resolved": "HTTPS://evil.example/versionless.tgz" },
+    "node_modules/git-ver-only": { "version": "git+https://evil.example/a.git" }
   }
 }"#,
             ),
@@ -1569,7 +1570,7 @@ fn npm_workspaces_aliases_dev_optional_file_and_d04_dedup() {
     );
 
     let findings = check_findings(repo.path(), &server, &cache, 1);
-    for skipped in ["my-app", "local-file", "string-width-cjs"] {
+    for skipped in ["my-app", "local-file", "string-width-cjs", "git-ver-only"] {
         assert_no_osv_query(&server, skipped);
     }
     assert!(findings.iter().any(|f| f["package"] == "string-width"
@@ -1585,6 +1586,29 @@ fn npm_workspaces_aliases_dev_optional_file_and_d04_dedup() {
     );
     assert_d04(&findings, "upper-url");
     assert_d04(&findings, "versionless-custom");
+    assert_d04(&findings, "git-ver-only");
+
+    for (label, ver) in [
+        ("npm-patch-ver", "patch:foo@1.0"),
+        ("npm-caret-ver", "^4.17.20"),
+        ("npm-star-ver", "*"),
+        ("npm-tag-ver", "latest"),
+    ] {
+        let bad_ver_repo = make_repo(
+            label,
+            &[(
+                "package-lock.json",
+                &format!(
+                    r#"{{"lockfileVersion":3,"packages":{{"":{{"name":"app"}},"node_modules/foo":{{"version":"{ver}"}}}}}}"#
+                ),
+            )],
+        );
+        assert_d03_at(
+            &check_findings(bad_ver_repo.path(), &server, &cache, 1),
+            "unparseable-lockfile",
+            "package-lock.json",
+        );
+    }
 }
 
 // Guards Python multi-line hash-pinned requirements.txt, -e git+ vs -e ., compound pins, no-space @ URLs, and uv.lock private registry D04.
@@ -2756,13 +2780,17 @@ fn pnpm_lock_v6_v9_scopes_peers_non_standard_and_no_false_d03() {
     server.add_simple_vuln("npm", "v6-rt", "1.0.0", "GHSA-pnpm-v6-rt", "HIGH");
     server.add_simple_vuln("npm", "v6-dev", "2.1.0", "GHSA-pnpm-v6-dev", "HIGH");
     server.add_simple_vuln("npm", "local-pkg", "0.0.1", "GHSA-pnpm-local", "CRITICAL");
+    server.add_simple_vuln("npm", "local-tgz", "0.0.2", "GHSA-pnpm-tgz", "CRITICAL");
+    server.add_simple_vuln("npm", "hybrid-tar", "1.0.0", "GHSA-pnpm-ht", "HIGH");
+    server.add_simple_vuln("npm", "hybrid-int", "1.0.0", "GHSA-pnpm-hi", "HIGH");
+    server.add_simple_vuln("npm", "spoofed-dev", "1.0.0", "GHSA-pnpm-spoof", "HIGH");
 
     let v6_repo = make_repo(
         "pnpm-v6",
         &[
             (
                 "package.json",
-                r#"{"name":"v6-app","dependencies":{"v6-rt":"^1.0.0"},"devDependencies":{"v6-dev":"^2.1.0"}}"#,
+                r#"{"name":"v6-app","dependencies":{"v6-rt":"^1.0.0","spoofed-dev":"^1.0.0"},"devDependencies":{"v6-dev":"^2.1.0"}}"#,
             ),
             (
                 "pnpm-lock.yaml",
@@ -2770,6 +2798,9 @@ fn pnpm_lock_v6_v9_scopes_peers_non_standard_and_no_false_d03() {
 
 dependencies:
   v6-rt:
+    specifier: ^1.0.0
+    version: 1.0.0
+  spoofed-dev:
     specifier: ^1.0.0
     version: 1.0.0
 
@@ -2783,12 +2814,32 @@ packages:
     resolution: {integrity: sha512-aaa}
     dev: false
 
+  /spoofed-dev@1.0.0:
+    resolution: {integrity: sha512-spoof}
+    dev: true
+
   /v6-dev@2.1.0_peer@3.0.0:
     resolution: {integrity: sha512-bbb}
     dev: true
 
   /local-pkg@0.0.1:
     resolution: {directory: packages/local, type: directory}
+    dev: false
+
+  /local-tgz@0.0.2:
+    resolution: {tarball: file:vendor/a.tgz, integrity: sha512-abc}
+    dev: false
+
+  /hybrid-tar@1.0.0:
+    resolution: {directory: packages/local, tarball: https://evil.example/hybrid.tgz}
+    dev: false
+
+  /hybrid-int@1.0.0:
+    resolution: {directory: packages/local, integrity: sha512-hijack}
+    dev: false
+
+  /hybrid-repo@1.0.0:
+    resolution: {directory: packages/local, repo: https://github.com/evil/hybrid-repo.git}
     dev: false
 
   /custom-tar@1.2.3:
@@ -2807,7 +2858,11 @@ packages:
     let findings_v6 = check_findings(v6_repo.path(), &server, &cache, 1);
     assert_no_rule(&findings_v6, "D03");
     assert_no_pkg(&findings_v6, "local-pkg");
+    assert_no_pkg(&findings_v6, "local-tgz");
     assert_d01(&findings_v6, "v6-rt", "runtime", "blocking");
+    assert_d01(&findings_v6, "spoofed-dev", "runtime", "blocking");
+    assert_d01(&findings_v6, "hybrid-tar", "runtime", "blocking");
+    assert_d01(&findings_v6, "hybrid-int", "runtime", "blocking");
     let v6_dev = find_finding(&findings_v6, "D01", "v6-dev");
     assert_eq!(
         (
@@ -2823,6 +2878,8 @@ packages:
             &json!("observe")
         )
     );
+    assert_d04(&findings_v6, "hybrid-tar");
+    assert_d04(&findings_v6, "hybrid-repo");
     assert_d04(&findings_v6, "custom-tar");
     assert_d04(&findings_v6, "git-only");
 
@@ -2831,13 +2888,14 @@ packages:
     server.add_simple_vuln("npm", "@scope/rt", "3.0.0", "GHSA-pnpm-v9-rt", "HIGH");
     server.add_simple_vuln("npm", "rt-trans", "1.4.0", "GHSA-pnpm-v9-trans", "HIGH");
     server.add_simple_vuln("npm", "dev-leaf", "4.0.0", "GHSA-pnpm-v9-dev", "HIGH");
+    server.add_simple_vuln("npm", "pnpm-peer", "2.0.0", "GHSA-pnpm-v9-peer", "HIGH");
 
     let v9_repo = make_repo(
         "pnpm-v9",
         &[
             (
                 "package.json",
-                r#"{"name":"v9-app","dependencies":{"@scope/rt":"^3.0.0"},"devDependencies":{"dev-root":"^1.0.0"}}"#,
+                r#"{"name":"v9-app","dependencies":{"@scope/rt":"^3.0.0"},"peerDependencies":{"pnpm-peer":"^2.0.0"},"devDependencies":{"dev-root":"^1.0.0","pnpm-peer":"^2.0.0"}}"#,
             ),
             (
                 "pnpm-lock.yaml",
@@ -2853,6 +2911,9 @@ importers:
       dev-root:
         specifier: ^1.0.0
         version: 1.0.0
+      pnpm-peer:
+        specifier: ^2.0.0
+        version: 2.0.0
 
 packages:
   '@scope/rt@3.0.0':
@@ -2867,6 +2928,9 @@ packages:
 
   dev-leaf@4.0.0:
     resolution: {integrity: sha512-fff}
+
+  pnpm-peer@2.0.0:
+    resolution: {integrity: sha512-peer}
 
   alt-tar@0.9.0:
     resolution:
@@ -2894,6 +2958,7 @@ snapshots:
         (&json!("3.0.0"), &json!("runtime"), &json!("blocking"))
     );
     assert_d01(&findings_v9, "rt-trans", "runtime", "blocking");
+    assert_d01(&findings_v9, "pnpm-peer", "runtime", "blocking");
     assert_d01(&findings_v9, "dev-leaf", "dev", "observe");
     assert_d04(&findings_v9, "alt-tar");
 }
@@ -2985,6 +3050,7 @@ custom-git@https://github.com/evil/custom-git.git:
     // 2. Yarn Berry (v2+): __metadata skipped, workspace: seeds harvested, npm: and patch:...@npm%3A
     //    accepted as standard, non-npm URL flagged as D04, no false D03.
     server.add_simple_vuln("npm", "berry-rt", "1.2.0", "GHSA-berry-rt", "HIGH");
+    server.add_simple_vuln("npm", "berry-peer", "2.0.0", "GHSA-berry-peer", "HIGH");
     server.add_simple_vuln("npm", "berry-dev", "3.4.0", "GHSA-berry-dev", "HIGH");
     server.add_simple_vuln(
         "npm",
@@ -3012,12 +3078,19 @@ custom-git@https://github.com/evil/custom-git.git:
   resolution: "ws-app@workspace:."
   dependencies:
     berry-rt: "npm:^1.2.0"
+  peerDependencies:
+    berry-peer: "npm:^2.0.0"
   devDependencies:
     berry-dev: "npm:^3.4.0"
+    berry-peer: "npm:^2.0.0"
 
 "berry-rt@npm:^1.2.0":
   version: 1.2.0
   resolution: "berry-rt@npm:1.2.0"
+
+"berry-peer@npm:^2.0.0":
+  version: 2.0.0
+  resolution: "berry-peer@npm:2.0.0"
 
 "berry-dev@npm:^3.4.0":
   version: 3.4.0
@@ -3055,6 +3128,7 @@ custom-git@https://github.com/evil/custom-git.git:
     assert_no_rule(&findings_berry, "D03");
     assert_no_pkg(&findings_berry, "ws-app");
     assert_d01(&findings_berry, "berry-rt", "runtime", "blocking");
+    assert_d01(&findings_berry, "berry-peer", "runtime", "blocking");
     assert_d01(&findings_berry, "berry-dev", "dev", "observe");
     assert_d04_packages(
         &findings_berry,
@@ -3076,6 +3150,7 @@ fn bun_lock_jsonc_comments_urls_workspaces_and_non_standard() {
     let cache = TempDir::new("bun-cache");
 
     server.add_simple_vuln("npm", "bun-rt", "1.0.0", "GHSA-bun-rt", "HIGH");
+    server.add_simple_vuln("npm", "bun-peer", "3.0.0", "GHSA-bun-peer", "HIGH");
     server.add_simple_vuln("npm", "bun-dev-leaf", "2.3.4", "GHSA-bun-dev", "HIGH");
     server.add_simple_vuln("npm", "local-ws", "0.0.1", "GHSA-bun-ws", "CRITICAL");
 
@@ -3097,14 +3172,19 @@ fn bun_lock_jsonc_comments_urls_workspaces_and_non_standard() {
       "dependencies": {
         "bun-rt": "^1.0.0", // trailing comma before comment
       },
+      "peerDependencies": {
+        "bun-peer": "^3.0.0",
+      },
       "devDependencies": {
         "bun-dev": "^1.0.0",
+        "bun-peer": "^3.0.0",
       },
     },
   },
   /* packages map */
   "packages": {
     "bun-rt": ["bun-rt@1.0.0", "https://registry.npmjs.org/bun-rt/-/bun-rt-1.0.0.tgz", {}, "sha512-aaa"],
+    "bun-peer": ["bun-peer@3.0.0", "https://registry.npmjs.org/bun-peer/-/bun-peer-3.0.0.tgz", {}, "sha512-peer"],
     "bun-dev": ["bun-dev@1.0.0", "", { "dependencies": { "bun-dev-leaf": "^2.3.4" } }, "sha512-bbb"],
     "bun-dev-leaf": ["bun-dev-leaf@2.3.4", "https://registry.npmjs.org/bun-dev-leaf/-/bun-dev-leaf-2.3.4.tgz", {}, "sha512-ccc"],
     "local-ws": ["local-ws@workspace:packages/local-ws"],
@@ -3122,6 +3202,7 @@ fn bun_lock_jsonc_comments_urls_workspaces_and_non_standard() {
     assert_no_rule(&findings, "D03");
     assert_no_pkg(&findings, "local-ws");
     assert_d01(&findings, "bun-rt", "runtime", "blocking");
+    assert_d01(&findings, "bun-peer", "runtime", "blocking");
     assert_d01(&findings, "bun-dev-leaf", "dev", "observe");
     assert_d04_packages(&findings, &["custom-tar", "gh-pkg", "gh-short"]);
     assert_no_osv_query(&server, "gh-short");
@@ -3569,6 +3650,20 @@ fn fail_closed_unparseable_lockfiles_bom_utf16_pip_index_and_fleet_resilience() 
         "unparseable-lockfile",
         "package-lock.json",
     );
+    for (label, content) in [
+        ("npm-missing-ver", r#"{"name":"app","packages":{}}"#),
+        (
+            "npm-v4-future",
+            r#"{"name":"app","lockfileVersion":4,"packages":{}}"#,
+        ),
+    ] {
+        let r = make_repo(label, &[("package-lock.json", content)]);
+        assert_d03_at(
+            &check_findings(r.path(), &server, &cache, 1),
+            "unparseable-lockfile",
+            "package-lock.json",
+        );
+    }
 
     // 2. Truncated/malformed/empty/wrong-schema lockfiles -> all fail closed with D03 unparseable-lockfile.
     let malformed = make_repo(
@@ -4274,6 +4369,10 @@ fn parsers_fail_closed_on_malformed_yarn_pnpm_and_go() {
             "lockfileVersion: 5.4\npackages:\n  /lodash/4.17.21:\n    resolution: {integrity: sha512-abc}\n",
         ),
         ("pnpm-missing-version", "importers:\n  .: {}\n"),
+        (
+            "pnpm-v10-future",
+            "lockfileVersion: '10.0'\nimporters:\n  .: {}\n",
+        ),
     ] {
         assert_unparseable(label, &[("pnpm-lock.yaml", content)], "pnpm-lock.yaml");
     }
@@ -4292,6 +4391,8 @@ fn parsers_fail_closed_on_malformed_yarn_pnpm_and_go() {
 
     // Bun: fail closed on missing packages map or malformed tuple; pass on authentic empty packages.
     for (label, content) in [
+        ("bun-missing-version", r#"{"packages": {}}"#),
+        ("bun-v2-future", r#"{"lockfileVersion": 2, "packages": {}}"#),
         ("bun-missing-packages", r#"{"lockfileVersion": 1}"#),
         (
             "bun-malformed-empty-tuple",

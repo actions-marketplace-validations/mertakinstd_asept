@@ -15,6 +15,7 @@ struct PnpmResolution {
     tarball: Option<String>,
     repo: Option<String>,
     directory: Option<String>,
+    integrity: Option<String>,
 }
 
 struct PnpmPackage {
@@ -105,6 +106,7 @@ pub(super) fn parse(
                     | "dependencies"
                     | "devDependencies"
                     | "optionalDependencies"
+                    | "peerDependencies"
             ) && !top_val.is_empty()
                 && top_val != "{}"
             {
@@ -114,7 +116,7 @@ pub(super) fn parse(
             }
             if top_key == "lockfileVersion" {
                 if let Some(major) = parse_pnpm_lockfile_major(top_val)
-                    && major >= 6
+                    && matches!(major, 6..=9)
                 {
                     lockfile_major = Some(major);
                 } else {
@@ -126,7 +128,9 @@ pub(super) fn parse(
             } else {
                 match top_key {
                     "importers" => TopSection::Importers,
-                    "dependencies" | "optionalDependencies" => TopSection::RootDeps(Scope::Runtime),
+                    "dependencies" | "optionalDependencies" | "peerDependencies" => {
+                        TopSection::RootDeps(Scope::Runtime)
+                    }
                     "devDependencies" => TopSection::RootDeps(Scope::Dev),
                     "packages" => TopSection::Packages,
                     "snapshots" => TopSection::Snapshots,
@@ -158,7 +162,10 @@ pub(super) fn parse(
                     };
                     if matches!(
                         k,
-                        "dependencies" | "devDependencies" | "optionalDependencies"
+                        "dependencies"
+                            | "devDependencies"
+                            | "optionalDependencies"
+                            | "peerDependencies"
                     ) && !v.is_empty()
                         && v != "{}"
                     {
@@ -166,7 +173,9 @@ pub(super) fn parse(
                         continue;
                     }
                     importer_dep_scope = match k {
-                        "dependencies" | "optionalDependencies" => Some(Scope::Runtime),
+                        "dependencies" | "optionalDependencies" | "peerDependencies" => {
+                            Some(Scope::Runtime)
+                        }
                         "devDependencies" => Some(Scope::Dev),
                         _ => None,
                     };
@@ -357,11 +366,9 @@ pub(super) fn parse(
         return;
     }
 
-    if runtime_seeds.is_empty() && dev_seeds.is_empty() {
-        let fallback = collect_package_json_scopes(path, files, tracked_paths);
-        runtime_seeds = fallback.runtime;
-        dev_seeds = fallback.dev;
-    }
+    let pkg_seeds = collect_package_json_scopes(path, files, tracked_paths);
+    runtime_seeds.extend(pkg_seeds.runtime);
+    dev_seeds.extend(pkg_seeds.dev);
 
     let propagated = propagate_scopes_by_name(&runtime_seeds, &dev_seeds, &edges);
     let mut dedup: JsDepMap = BTreeMap::new();
@@ -393,10 +400,10 @@ pub(super) fn parse(
                     .filter(|v| is_concrete_semver_like(v))
             });
 
-        let scope = match pkg.dev {
-            Some(true) => Scope::Dev,
-            Some(false) => Scope::Runtime,
-            None => propagated.get(&name).copied().unwrap_or(Scope::Runtime),
+        let scope = match (propagated.get(&name).copied(), pkg.dev) {
+            (Some(Scope::Runtime), _) | (_, Some(false)) => Scope::Runtime,
+            (_, Some(true)) | (Some(Scope::Dev), None) => Scope::Dev,
+            _ => Scope::Runtime,
         };
 
         let non_std_source = non_standard_pnpm_source(&pkg);
@@ -448,15 +455,20 @@ fn parse_pnpm_lockfile_major(raw: &str) -> Option<u32> {
 }
 
 fn is_local_pnpm_package(pkg: &PnpmPackage) -> bool {
-    if pkg.resolution.directory.is_some() || pkg.resolution.res_type.as_deref() == Some("directory")
-    {
-        return true;
-    }
-    if pkg
+    let has_local_tarball = pkg
         .resolution
         .tarball
         .as_deref()
-        .is_some_and(|u| starts_with_ignore_ascii_case(u, "file:"))
+        .is_some_and(|u| starts_with_ignore_ascii_case(u, "file:"));
+    if ((pkg.resolution.integrity.is_some() || pkg.resolution.tarball.is_some())
+        && !has_local_tarball)
+        || non_standard_pnpm_source(pkg).is_some()
+    {
+        return false;
+    }
+    if pkg.resolution.directory.is_some()
+        || pkg.resolution.res_type.as_deref() == Some("directory")
+        || has_local_tarball
     {
         return true;
     }
@@ -479,7 +491,9 @@ fn non_standard_pnpm_source(pkg: &PnpmPackage) -> Option<String> {
     if let Some(repo) = pkg.resolution.repo.as_ref() {
         return Some(repo.clone());
     }
-    if let Some(tarball) = pkg.resolution.tarball.as_ref() {
+    if let Some(tarball) = pkg.resolution.tarball.as_ref()
+        && !starts_with_ignore_ascii_case(tarball, "file:")
+    {
         if !is_standard_npm_url(tarball) {
             return Some(tarball.clone());
         }
@@ -610,6 +624,7 @@ fn apply_resolution_field(key: &str, val: &str, out: &mut PnpmResolution) {
         "tarball" => out.tarball = Some(cleaned),
         "repo" => out.repo = Some(cleaned),
         "directory" => out.directory = Some(cleaned),
+        "integrity" => out.integrity = Some(cleaned),
         _ => {}
     }
 }

@@ -409,15 +409,29 @@ pub(super) fn split_npm_name_version(raw: &str) -> Option<(String, String)> {
 
 pub(super) fn is_concrete_semver_like(ver: &str) -> bool {
     let v = ver.trim();
-    !v.is_empty()
-        && !is_local_js_protocol(v)
-        && !is_non_standard_npm_spec(v)
-        && !v.contains("://")
-        && !v.contains('/')
-        && !v.contains('#')
-        && !starts_with_ignore_ascii_case(v, "patch:")
-        && !starts_with_ignore_ascii_case(v, "npm:")
-        && !starts_with_ignore_ascii_case(v, "exec:")
+    let (without_build, build) = match v.split_once('+') {
+        Some((a, b)) => (a, Some(b)),
+        None => (v, None),
+    };
+    let (core, pre) = match without_build.split_once('-') {
+        Some((a, b)) => (a, Some(b)),
+        None => (without_build, None),
+    };
+    let mut parts = core.split('.');
+    let valid_core = (0..3).all(|_| {
+        parts
+            .next()
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    }) && parts.next().is_none();
+    let valid_ext = |opt: Option<&str>| {
+        opt.is_none_or(|s| {
+            !s.is_empty()
+                && s.split('.').all(|seg| {
+                    !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                })
+        })
+    };
+    valid_core && valid_ext(pre) && valid_ext(build)
 }
 
 pub(super) fn is_non_standard_npm_spec(spec: &str) -> bool {

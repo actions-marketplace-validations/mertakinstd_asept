@@ -18,6 +18,7 @@ struct YarnEntry {
     resolved: Option<String>,
     resolution: Option<String>,
     deps: Vec<String>,
+    peer_deps: Vec<String>,
     dev_deps: Vec<String>,
 }
 
@@ -25,6 +26,7 @@ struct YarnEntry {
 enum YarnSubSection {
     None,
     Deps,
+    PeerDeps,
     DevDeps,
 }
 
@@ -70,6 +72,7 @@ pub(super) fn parse(
             && is_berry_workspace_resolution(res)
         {
             seeds.runtime.extend(entry.deps.iter().cloned());
+            seeds.runtime.extend(entry.peer_deps.iter().cloned());
             seeds.dev.extend(entry.dev_deps.iter().cloned());
             continue;
         }
@@ -230,6 +233,7 @@ fn parse_yarn_entries(content: &str, is_berry: bool) -> (Vec<YarnEntry>, bool, b
                         set_checked_field(&mut entry.resolution, val, &mut has_invalid_line);
                     }
                     "dependencies" | "optionalDependencies" => sub = YarnSubSection::Deps,
+                    "peerDependencies" => sub = YarnSubSection::PeerDeps,
                     "devDependencies" => sub = YarnSubSection::DevDeps,
                     _ => {}
                 }
@@ -262,10 +266,10 @@ fn parse_yarn_entries(content: &str, is_berry: bool) -> (Vec<YarnEntry>, bool, b
                 has_invalid_line = true;
                 continue;
             };
-            let target = if sub == YarnSubSection::DevDeps {
-                &mut entry.dev_deps
-            } else {
-                &mut entry.deps
+            let target = match sub {
+                YarnSubSection::DevDeps => &mut entry.dev_deps,
+                YarnSubSection::PeerDeps => &mut entry.peer_deps,
+                YarnSubSection::Deps | YarnSubSection::None => &mut entry.deps,
             };
             let name = strip_quotes(dep_key);
             if !name.is_empty() {

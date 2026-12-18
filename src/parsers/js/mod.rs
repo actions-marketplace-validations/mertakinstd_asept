@@ -10,7 +10,8 @@ use crate::parsers::common::{
 };
 use common::{
     JS_LOCKFILES, JsDepMap, PackageJson, ParsedJsEntry, emit_deduped_js_deps,
-    is_non_standard_npm_spec, is_standard_npm_url, push_js_d04, record_js_entry,
+    is_concrete_semver_like, is_non_standard_npm_spec, is_standard_npm_url, push_js_d04,
+    record_js_entry,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -143,7 +144,7 @@ fn parse_package_lock(
     };
     let Some(packages) = lock
         .packages
-        .filter(|_| !lock.lockfile_version.is_some_and(|v| v < 2))
+        .filter(|_| matches!(lock.lockfile_version, Some(2 | 3)))
     else {
         push_unparseable_d03(
             out,
@@ -179,16 +180,22 @@ fn parse_package_lock(
         } else {
             Scope::Runtime
         };
-        let non_std_source = entry
+        let raw_ver = entry
+            .version
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+        let ver_non_std = raw_ver
+            .filter(|v| is_non_standard_npm_spec(v))
+            .map(String::from);
+        let resolved_non_std = entry
             .resolved
             .as_deref()
             .filter(|url| !is_standard_npm_url(url))
             .map(String::from);
-        let version = entry
-            .version
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
+        let non_std_source = resolved_non_std.or(ver_non_std);
+        let version = raw_ver
+            .filter(|v| is_concrete_semver_like(v))
             .map(String::from);
 
         if !record_js_entry(
