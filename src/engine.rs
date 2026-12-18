@@ -6,7 +6,7 @@ use crate::ir::{
 use crate::osv::{AdvisoryDetail, OsvResult, QueryKey, query_dependencies, stale_warning_for_keys};
 use crate::parsers::{ParsedSurface, parse_surface};
 use crate::policy::{GlobalPolicy, Policy, PolicyMode, WaiverTarget, WaiverVerdict, today_utc};
-use crate::ratchet::RatchetSet;
+use crate::ratchet::{CentralRatchetCache, RatchetSet};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
@@ -64,12 +64,21 @@ pub fn run_check(opts: &CheckOptions) -> Result<CheckReport, AseptError> {
         vec![(root, policy)]
     };
 
+    let mut central_ratchet = CentralRatchetCache::default();
     let mut prepared = Vec::with_capacity(repo_entries.len());
     let mut ttl_groups: BTreeMap<u64, BTreeSet<QueryKey>> = BTreeMap::new();
 
     for (root, policy) in repo_entries {
-        let ratchet = RatchetSet::load_for_repo(&root)?;
         let surface = discover_repo_surface(&root, opts.staged)?;
+        let ratchet = if opts.staged
+            && surface.files.is_empty()
+            && surface.tracked_paths.is_empty()
+            && surface.unreadable_paths.is_empty()
+        {
+            RatchetSet::default()
+        } else {
+            central_ratchet.load_for_repo(&root)?
+        };
         let parsed = parse_surface(
             &surface.files,
             &surface.tracked_paths,

@@ -111,12 +111,32 @@ fn run_git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, AseptError> {
     Ok(out.stdout)
 }
 
-fn git_null_paths(repo_root: &Path, args: &[&str]) -> Result<Vec<String>, AseptError> {
+struct GitPath {
+    rel: String,
+    valid_utf8: bool,
+}
+
+impl GitPath {
+    fn from_bytes(slice: &[u8]) -> Self {
+        match std::str::from_utf8(slice) {
+            Ok(s) => Self {
+                rel: s.to_owned(),
+                valid_utf8: true,
+            },
+            Err(_) => Self {
+                rel: String::from_utf8_lossy(slice).into_owned(),
+                valid_utf8: false,
+            },
+        }
+    }
+}
+
+fn git_null_paths(repo_root: &Path, args: &[&str]) -> Result<Vec<GitPath>, AseptError> {
     let stdout = run_git(repo_root, args)?;
     Ok(stdout
         .split(|&b| b == 0)
         .filter(|slice| !slice.is_empty())
-        .map(|slice| String::from_utf8_lossy(slice).into_owned())
+        .map(GitPath::from_bytes)
         .collect())
 }
 
@@ -128,11 +148,18 @@ fn git_staged_index_entries(
     let mut tracked_paths = HashSet::new();
     let mut staged_non_regular = HashSet::new();
     for entry in stdout.split(|&b| b == 0).filter(|s| !s.is_empty()) {
-        let line = String::from_utf8_lossy(entry);
-        let Some((meta, path)) = line.split_once('\t') else {
+        let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
             continue;
         };
-        if path.is_empty() || has_ignored_component(path) || ignore.is_match(path) {
+        let Ok(meta) = std::str::from_utf8(&entry[..tab_pos]) else {
+            continue;
+        };
+        let raw_path = &entry[tab_pos + 1..];
+        if raw_path.is_empty() {
+            continue;
+        }
+        let gp = GitPath::from_bytes(raw_path);
+        if !gp.valid_utf8 || has_ignored_component(&gp.rel) || ignore.is_match(&gp.rel) {
             continue;
         }
         let mut parts = meta.split_whitespace();
@@ -142,13 +169,12 @@ fn git_staged_index_entries(
         if stage != Some("0") {
             continue;
         }
-        let path_owned = path.to_string();
         match mode {
             Some("100644" | "100755") => {
-                tracked_paths.insert(path_owned);
+                tracked_paths.insert(gp.rel);
             }
             Some("120000" | "160000") => {
-                staged_non_regular.insert(path_owned);
+                staged_non_regular.insert(gp.rel);
             }
             _ => {}
         }
@@ -342,9 +368,13 @@ pub fn discover_repo_surface(repo_root: &Path, staged: bool) -> Result<SurfaceFi
                 "-z",
             ],
         )?;
-        let relevant: Vec<String> = staged_paths
+        let relevant: Vec<GitPath> = staged_paths
             .into_iter()
-            .filter(|p| !has_ignored_component(p) && !ignore.is_match(p) && is_surface_path(p))
+            .filter(|p| {
+                !has_ignored_component(&p.rel)
+                    && !ignore.is_match(&p.rel)
+                    && is_surface_path(&p.rel)
+            })
             .collect();
 
         if relevant.is_empty() {
@@ -354,7 +384,16 @@ pub fn discover_repo_surface(repo_root: &Path, staged: bool) -> Result<SurfaceFi
         let (mut tracked_paths, staged_non_regular) = git_staged_index_entries(repo_root, &ignore)?;
         let mut files = BTreeMap::new();
         let mut unreadable_paths = BTreeMap::new();
-        for rel in relevant {
+        for entry in relevant {
+            let rel = entry.rel;
+            if !entry.valid_utf8 {
+                tracked_paths.insert(rel.clone());
+                unreadable_paths.insert(
+                    rel,
+                    "Unreadable staged surface file (non-UTF-8 path in Git index)".to_string(),
+                );
+                continue;
+            }
             if staged_non_regular.contains(&rel) || !tracked_paths.contains(&rel) {
                 tracked_paths.insert(rel.clone());
                 unreadable_paths.insert(
@@ -399,8 +438,17 @@ pub fn discover_repo_surface(repo_root: &Path, staged: bool) -> Result<SurfaceFi
     let mut files = BTreeMap::new();
     let mut unreadable_paths = BTreeMap::new();
 
-    for rel in tracked {
+    for entry in tracked {
+        let rel = entry.rel;
         if has_ignored_component(&rel) || ignore.is_match(&rel) || !is_surface_path(&rel) {
+            continue;
+        }
+        if !entry.valid_utf8 {
+            tracked_paths.insert(rel.clone());
+            unreadable_paths.insert(
+                rel,
+                "Unreadable surface file (non-UTF-8 path in Git index)".to_string(),
+            );
             continue;
         }
         match inspect_working_tree_surface(repo_root, &rel)? {

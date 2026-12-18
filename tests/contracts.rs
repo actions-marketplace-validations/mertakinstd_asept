@@ -1810,6 +1810,105 @@ fn seal_central_vs_local_precedence_monotonic_drop_and_waiver_exclusion() {
 
     let out_shadow = run_env_expect(&["seal", repo_str], &server, &cache, &state_env, 0);
     assert!(String::from_utf8_lossy(&out_shadow.stderr).contains(".asept-ratchet.json"));
+
+    // 5. Symlinked, dangling, and looping local/central ratchets and ratchet.lock must fail closed with exit 2
+    // without mutating central state or following symlinks; untouched `--staged` skips ratchet IO.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let ext_dir = TempDir::new("seal-symlink-target");
+        let assert_symlink_rejected = |link_path: &Path,
+                                       seal_args: &[&str],
+                                       env: &[(&str, &str)],
+                                       targets: &[(&str, &Path)],
+                                       sentinel_file: &Path,
+                                       sentinel: &str| {
+            for (label, target) in targets {
+                let _ = fs::remove_file(link_path);
+                symlink(target, link_path).unwrap();
+                run_env_expect(&["check", repo_str], &server, &cache, env, 2);
+                run_env_expect(seal_args, &server, &cache, env, 2);
+                assert!(
+                    fs::symlink_metadata(link_path)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                    "{label}: seal must not overwrite symlink"
+                );
+                assert_eq!(
+                    fs::read_to_string(sentinel_file).unwrap(),
+                    sentinel,
+                    "{label}: symlink target must remain untouched"
+                );
+            }
+        };
+
+        let local_path = repo.path().join(".asept-ratchet.json");
+        let ext_file = ext_dir.path().join("target.json");
+        let sentinel = "{\"schema\": 1, \"fingerprints\": [\"sentinel\"]}\n";
+        fs::write(&ext_file, sentinel).unwrap();
+        assert_symlink_rejected(
+            &local_path,
+            &["seal", repo_str, "--local"],
+            &state_env,
+            &[
+                ("valid-local", ext_file.as_path()),
+                ("dangling-local", Path::new("does-not-exist-ratchet.json")),
+                ("loop-local", Path::new(".asept-ratchet.json")),
+            ],
+            &ext_file,
+            sentinel,
+        );
+        // Central seal with a broken local .asept-ratchet.json symlink must fail closed BEFORE writing central ratchet.json.
+        let untouched_state = TempDir::new("seal-central-untouched");
+        let untouched_env = [("ASEPT_STATE_DIR", untouched_state.path().to_str().unwrap())];
+        run_env_expect(&["seal", repo_str], &server, &cache, &untouched_env, 2);
+        assert!(
+            !untouched_state.path().join("ratchet.json").exists(),
+            "central seal must not mutate ratchet.json when local .asept-ratchet.json is a symlink"
+        );
+        // Untouched --staged check must exit 0 without touching the broken local ratchet.
+        run_env_expect(
+            &["check", repo_str, "--staged", "--json"],
+            &server,
+            &cache,
+            &state_env,
+            0,
+        );
+        let _ = fs::remove_file(&local_path);
+
+        let sym_state = TempDir::new("seal-central-symlink-state");
+        let central_path = sym_state.path().join("ratchet.json");
+        let sym_state_env = [("ASEPT_STATE_DIR", sym_state.path().to_str().unwrap())];
+        let ext_central = ext_dir.path().join("central-target.json");
+        let central_sentinel = "{\"schema\": 1, \"repos\": {\"/other\": [\"fp-1\"]}}\n";
+        fs::write(&ext_central, central_sentinel).unwrap();
+        assert_symlink_rejected(
+            &central_path,
+            &["seal", repo_str],
+            &sym_state_env,
+            &[
+                ("valid-central", ext_central.as_path()),
+                ("dangling-central", Path::new("does-not-exist-central.json")),
+                ("loop-central", Path::new("ratchet.json")),
+            ],
+            &ext_central,
+            central_sentinel,
+        );
+        let _ = fs::remove_file(&central_path);
+
+        // Symlinked ratchet.lock must fail closed with exit 2 without creating the target file.
+        let lock_victim = ext_dir.path().join("lock-victim.txt");
+        let lock_path = sym_state.path().join("ratchet.lock");
+        let _ = fs::remove_file(&lock_path);
+        symlink(&lock_victim, &lock_path).unwrap();
+        run_env_expect(&["seal", repo_str], &server, &cache, &sym_state_env, 2);
+        assert!(
+            !lock_victim.exists(),
+            "seal must not follow symlinked ratchet.lock to create external files"
+        );
+    }
 }
 
 // Guards fleet-wide deduplicated OSV batching: 3 repos sharing dependencies execute only 1 POST /v1/querybatch on cold cache while preserving exact per-repo stale-cache warnings when offline.
@@ -3155,6 +3254,37 @@ fn discovery_deleted_lockfile_and_symlink_fail_closed() {
         "unparseable-lockfile",
         "go.sum",
     );
+
+    // 6. Non-UTF-8 surface path tracked/staged in Git must emit D03 [unparseable-lockfile].
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let non_utf8_repo = TempDir::new("non-utf8-surface");
+        init_git_repo(non_utf8_repo.path());
+        let bad_dir = non_utf8_repo.path().join(OsStr::from_bytes(b"bad\xffdir"));
+        fs::create_dir_all(&bad_dir).expect("create non-utf8 dir");
+        fs::write(
+            bad_dir.join("Cargo.lock"),
+            cargo_lock(&[("serde", "1.0.210")]),
+        )
+        .expect("write non-utf8 Cargo.lock");
+        git(non_utf8_repo.path(), &["add", "-A"]);
+
+        assert_d03_at(
+            &check_staged_findings(non_utf8_repo.path(), &server, &cache, true, 1),
+            "unparseable-lockfile",
+            "bad\u{FFFD}dir/Cargo.lock",
+        );
+
+        commit_all(non_utf8_repo.path());
+        assert_d03_at(
+            &check_findings(non_utf8_repo.path(), &server, &cache, 1),
+            "unparseable-lockfile",
+            "bad\u{FFFD}dir/Cargo.lock",
+        );
+    }
 }
 
 // Guards fail-closed parser validation on malformed yarn.lock, pnpm-lock.yaml, go.mod, and go.sum alongside clean authentic edge cases.

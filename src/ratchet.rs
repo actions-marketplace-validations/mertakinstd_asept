@@ -1,5 +1,5 @@
 use crate::ir::{AseptError, Fingerprint};
-use crate::store::{atomic_write, canonical_slash_path, resolve_xdg_dir};
+use crate::store::{atomic_write, canonical_slash_path, check_regular_file, resolve_xdg_dir};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -29,36 +29,53 @@ pub struct SealWriteOutcome {
 }
 
 #[derive(Debug, Default)]
-pub struct RatchetSet {
-    fingerprints: HashSet<String>,
+pub struct CentralRatchetCache {
+    loaded: Option<Option<CentralRatchetFile>>,
 }
 
-impl RatchetSet {
-    pub fn load_for_repo(repo_root: &Path) -> Result<Self, AseptError> {
+impl CentralRatchetCache {
+    pub fn load_for_repo(&mut self, repo_root: &Path) -> Result<RatchetSet, AseptError> {
         let local_path = repo_root.join(".asept-ratchet.json");
-        if local_path.exists() {
+        if check_regular_file(&local_path)? {
             let parsed = read_ratchet_json(&local_path, |r: &LocalRatchetFile| r.schema)?;
-            return Ok(Self {
+            return Ok(RatchetSet {
                 fingerprints: parsed.fingerprints.into_iter().collect(),
             });
         }
 
-        let Ok(central_path) = resolve_central_ratchet_path() else {
-            return Ok(Self::default());
+        let Some(parsed) = self.get_or_load()? else {
+            return Ok(RatchetSet::default());
         };
-        if !central_path.exists() {
-            return Ok(Self::default());
-        }
-        let parsed = read_ratchet_json(&central_path, |r: &CentralRatchetFile| r.schema)?;
         let key = canonical_slash_path(repo_root);
         let fingerprints = parsed
             .repos
             .get(&key)
             .map(|list| list.iter().cloned().collect())
             .unwrap_or_default();
-        Ok(Self { fingerprints })
+        Ok(RatchetSet { fingerprints })
     }
 
+    fn get_or_load(&mut self) -> Result<Option<&CentralRatchetFile>, AseptError> {
+        if self.loaded.is_none() {
+            let loaded = match resolve_central_ratchet_path() {
+                Ok(central_path) if check_regular_file(&central_path)? => Some(read_ratchet_json(
+                    &central_path,
+                    |r: &CentralRatchetFile| r.schema,
+                )?),
+                Ok(_) | Err(_) => None,
+            };
+            self.loaded = Some(loaded);
+        }
+        Ok(self.loaded.as_ref().and_then(Option::as_ref))
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct RatchetSet {
+    fingerprints: HashSet<String>,
+}
+
+impl RatchetSet {
     pub fn contains(&self, fp: &Fingerprint) -> bool {
         self.fingerprints.contains(fp.as_str())
     }
@@ -72,7 +89,7 @@ impl RatchetSet {
 
         if local {
             let local_path = repo_root.join(".asept-ratchet.json");
-            let prior: BTreeSet<String> = if local_path.exists() {
+            let prior: BTreeSet<String> = if check_regular_file(&local_path)? {
                 read_ratchet_json(&local_path, |r: &LocalRatchetFile| r.schema)?
                     .fingerprints
                     .into_iter()
@@ -94,12 +111,14 @@ impl RatchetSet {
             });
         }
 
+        let shadowed_by_local = check_regular_file(&repo_root.join(".asept-ratchet.json"))?;
         let central_path = resolve_central_ratchet_path()?;
         if let Some(parent) = central_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| AseptError::Io(format!("create dir {}: {e}", parent.display())))?;
         }
         let lock_path = central_path.with_file_name("ratchet.lock");
+        check_regular_file(&lock_path)?;
         let lock_file = fs::OpenOptions::new()
             .create(true)
             .read(true)
@@ -111,7 +130,7 @@ impl RatchetSet {
             .lock()
             .map_err(|e| AseptError::Io(format!("lock {}: {e}", lock_path.display())))?;
 
-        let mut central = if central_path.exists() {
+        let mut central = if check_regular_file(&central_path)? {
             read_ratchet_json(&central_path, |r: &CentralRatchetFile| r.schema)?
         } else {
             CentralRatchetFile {
@@ -139,7 +158,6 @@ impl RatchetSet {
         write_ratchet_json(&central_path, &central)?;
         drop(lock_file);
 
-        let shadowed_by_local = repo_root.join(".asept-ratchet.json").exists();
         Ok(SealWriteOutcome {
             ratchet_path: central_path,
             sealed_count,

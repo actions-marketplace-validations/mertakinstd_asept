@@ -1,23 +1,36 @@
 use crate::ir::AseptError;
+use std::collections::hash_map::RandomState;
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::hash::BuildHasher;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+const MAX_TMP_ATTEMPTS: usize = 16;
+
+pub fn check_regular_file(path: &Path) -> Result<bool, AseptError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => Ok(true),
+        Ok(_) => Err(AseptError::Config(format!(
+            "path is not a regular file (symlink or special file): {}",
+            path.display()
+        ))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(AseptError::Io(format!("metadata {}: {e}", path.display()))),
+    }
+}
 
 pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), AseptError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| AseptError::Io(format!("create dir {}: {e}", parent.display())))?;
     }
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    let write_res = fs::File::create(&tmp).and_then(|mut file| {
-        file.write_all(content)?;
-        file.sync_all()
-    });
+    check_regular_file(path)?;
+    let (tmp, mut file) = create_unique_tmp(path)?;
+    let write_res = file.write_all(content).and_then(|()| file.sync_all());
+    drop(file);
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);
         return Err(AseptError::Io(format!("write {}: {e}", tmp.display())));
@@ -31,6 +44,30 @@ pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), AseptError> {
         )));
     }
     Ok(())
+}
+
+fn create_unique_tmp(path: &Path) -> Result<(PathBuf, fs::File), AseptError> {
+    let pid = std::process::id();
+    for _ in 0..MAX_TMP_ATTEMPTS {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nonce = RandomState::new().hash_one((pid, seq));
+        let tmp = path.with_extension(format!("tmp.{pid}.{seq}.{nonce:016x}"));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(AseptError::Io(format!("create {}: {e}", tmp.display())));
+            }
+        }
+    }
+    Err(AseptError::Io(format!(
+        "failed to allocate unique temp file for {} after {MAX_TMP_ATTEMPTS} attempts",
+        path.display()
+    )))
 }
 
 pub fn resolve_home_dir() -> Option<PathBuf> {
