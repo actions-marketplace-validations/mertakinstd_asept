@@ -1153,6 +1153,44 @@ fn github_actions_surface_unpinned_tag_sha_osv_commit_and_local_skip() {
             && f["ecosystem"] == "GitHub Actions"
             && f["manifest_path"] == "action.yml"));
     }
+
+    // Non-mapping YAML root (scalar, quoted empty string, tagged empty, null, sequence) -> fail-closed D03.
+    for (label, file_path, body) in [
+        (
+            "wf-scalar",
+            ".github/workflows/scalar.yml",
+            "just a scalar\n",
+        ),
+        ("wf-quoted-empty", ".github/workflows/qempty.yml", "\"\"\n"),
+        ("wf-tagged-empty", ".github/workflows/tempty.yml", "!!str\n"),
+        ("wf-null", ".github/workflows/null.yml", "null\n"),
+        ("wf-seq", ".github/workflows/seq.yml", "- item\n"),
+        ("act-scalar", "action.yml", "just a scalar\n"),
+        ("act-quoted-empty", "action.yml", "\"\"\n"),
+        ("act-seq", "action.yml", "- item\n"),
+    ] {
+        let bad_root = make_repo(&format!("act-root-{label}"), &[(file_path, body)]);
+        let bf = check_findings(bad_root.path(), &server, &cache, 1);
+        assert!(
+            bf.iter().any(|f| f["rule"] == "D03"
+                && f["advisory"] == "unparseable-lockfile"
+                && f["ecosystem"] == "GitHub Actions"
+                && f["manifest_path"] == file_path),
+            "expected D03 unparseable-lockfile for {label}, got {bf:?}"
+        );
+    }
+
+    // Empty, comment-only, and explicit empty YAML docs pass cleanly with 0 findings.
+    let empty_docs = make_repo(
+        "act-empty-docs",
+        &[
+            (".github/workflows/empty.yml", ""),
+            (".github/workflows/comment.yml", "# comment only\n"),
+            (".github/workflows/explicit-empty.yml", "---\n"),
+            ("action.yml", "---\n"),
+        ],
+    );
+    assert!(check_findings(empty_docs.path(), &server, &cache, 0).is_empty());
 }
 
 // Guards 2-layer OSV cache: User-Agent, warm 0-HTTP hit, Layer-1 TTL refresh with Layer-2 hit, modified change refetch, offline/unreachable stale-cache warning, uncached fail-closed exit 2, and 503 retry.

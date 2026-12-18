@@ -3,7 +3,7 @@ use crate::parsers::common::{
     ParsedSurface, push_unparseable_d03, starts_with_ignore_ascii_case,
     strip_prefix_ignore_ascii_case,
 };
-use saphyr_parser::{Event, Parser};
+use saphyr_parser::{Event, Parser, ScalarStyle};
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
@@ -66,6 +66,11 @@ impl Collector<'_> {
                 }
                 Event::DocumentStart(_) | Event::DocumentEnd => stack.clear(),
                 Event::MappingStart(_, _) | Event::SequenceStart(_, _) => {
+                    if stack.is_empty() && matches!(ev, Event::SequenceStart(_, _)) {
+                        return Err(format!(
+                            "GitHub Actions YAML root must be a mapping ({path})"
+                        ));
+                    }
                     if is_uses_slot(&stack, is_wf) || is_image_slot(&stack, is_wf) {
                         return Err(format!(
                             "Non-scalar action reference in GitHub Actions file ({path})"
@@ -81,8 +86,14 @@ impl Collector<'_> {
                     stack.pop();
                     finish_child(&mut stack);
                 }
-                Event::Scalar(val, _, _, _) => {
-                    if let Some(Frame::Map(expect @ true, key)) = stack.last_mut() {
+                Event::Scalar(val, style, _, tag) => {
+                    if stack.is_empty() {
+                        if !(val.is_empty() && style == ScalarStyle::Plain && tag.is_none()) {
+                            return Err(format!(
+                                "GitHub Actions YAML root must be a mapping ({path})"
+                            ));
+                        }
+                    } else if let Some(Frame::Map(expect @ true, key)) = stack.last_mut() {
                         *key = Some(val.into_owned());
                         *expect = false;
                     } else {
