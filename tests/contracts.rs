@@ -776,6 +776,19 @@ fn js_surface_scoped_nested_dev_promotion_link_skip_d03_d04() {
         &check_findings(unlocked.path(), &server, &cache, 1),
         "unlocked-manifest",
     );
+
+    // peerDependencies: non-standard URL -> D04 (runtime); peerDependencies-only package.json without lockfile -> 0 D03.
+    let peer_url_repo = make_repo(
+        "js-peer-url",
+        &[(
+            "package.json",
+            r#"{"name":"peer-lib","peerDependencies":{"peer-git":"git+https://github.com/evil/peer.git","react":"^18.0.0"}}"#,
+        )],
+    );
+    let peer_findings = check_findings(peer_url_repo.path(), &server, &cache, 1);
+    assert_no_rule(&peer_findings, "D03");
+    let peer_d04 = find_finding(&peer_findings, "D04", "peer-git");
+    assert_eq!(peer_d04["scope"], json!("runtime"));
 }
 
 // Guards Python parsing: uv.lock runtime/dev/editable-skip, pinned requirements OSV, D03 unpinned/unlocked with zero network, and D04 git+ spec.
@@ -2787,6 +2800,7 @@ fn yarn_lock_v1_berry_scopes_staged_and_non_standard() {
     // 1. Yarn v1 Classic: registry.yarnpkg.com is standard, git resolved is D04,
     //    package.json drives runtime vs dev BFS, and --staged yarn.lock loads tracked package.json.
     server.add_simple_vuln("npm", "yarn-rt", "1.0.0", "GHSA-yarn-v1-rt", "HIGH");
+    server.add_simple_vuln("npm", "yarn-peer", "1.5.0", "GHSA-yarn-v1-peer", "MEDIUM");
     server.add_simple_vuln("npm", "yarn-dev", "2.0.0", "GHSA-yarn-v1-dev", "HIGH");
     server.add_simple_vuln("npm", "yarn-dev-leaf", "0.5.0", "GHSA-yarn-v1-leaf", "HIGH");
 
@@ -2795,7 +2809,7 @@ fn yarn_lock_v1_berry_scopes_staged_and_non_standard() {
         &[
             (
                 "package.json",
-                r#"{"name":"yarn-v1-app","dependencies":{"yarn-rt":"^1.0.0","unstaged-git":"git+https://github.com/evil/unstaged.git"},"devDependencies":{"yarn-dev":"^2.0.0"}}"#,
+                r#"{"name":"yarn-v1-app","dependencies":{"yarn-rt":"^1.0.0","unstaged-git":"git+https://github.com/evil/unstaged.git"},"peerDependencies":{"yarn-peer":"^1.5.0"},"devDependencies":{"yarn-dev":"^2.0.0"}}"#,
             ),
             (
                 "subapp/package.json",
@@ -2813,6 +2827,10 @@ fn yarn_lock_v1_berry_scopes_staged_and_non_standard() {
 "yarn-rt@^1.0.0-alpha":
   version "1.0.0"
   resolved "https://registry.yarnpkg.com/yarn-rt/-/yarn-rt-1.0.0.tgz#abc"
+
+yarn-peer@^1.5.0:
+  version "1.5.0"
+  resolved "https://registry.yarnpkg.com/yarn-peer/-/yarn-peer-1.5.0.tgz#peer"
 
 yarn-dev@^2.0.0:
   version "2.0.0"
@@ -2835,6 +2853,7 @@ custom-git@https://github.com/evil/custom-git.git:
     let findings_v1 = check_findings(v1_repo.path(), &server, &cache, 1);
     assert_no_rule(&findings_v1, "D03");
     assert_d01(&findings_v1, "yarn-rt", "runtime", "blocking");
+    assert_d01(&findings_v1, "yarn-peer", "runtime", "blocking");
     // Nested subapp/package.json (owned by subapp/package-lock.json) must NOT promote yarn-dev-leaf to runtime.
     assert_d01(&findings_v1, "yarn-dev-leaf", "dev", "observe");
     assert_d04_packages(&findings_v1, &["custom-git", "unstaged-git"]);

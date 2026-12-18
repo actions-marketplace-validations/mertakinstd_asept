@@ -91,6 +91,7 @@ fn parse_package_json(
     for (dep_map, scope) in [
         (&pkg.dependencies, Scope::Runtime),
         (&pkg.optional_dependencies, Scope::Runtime),
+        (&pkg.peer_dependencies, Scope::Runtime),
         (&pkg.dev_dependencies, Scope::Dev),
     ] {
         for (name, spec) in dep_map {

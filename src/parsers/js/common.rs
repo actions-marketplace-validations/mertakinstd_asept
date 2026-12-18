@@ -37,6 +37,8 @@ pub(super) struct PackageJson {
     pub dependencies: HashMap<String, String>,
     #[serde(default, rename = "optionalDependencies")]
     pub optional_dependencies: HashMap<String, String>,
+    #[serde(default, rename = "peerDependencies")]
+    pub peer_dependencies: HashMap<String, String>,
     #[serde(default, rename = "devDependencies")]
     pub dev_dependencies: HashMap<String, String>,
 }
@@ -99,6 +101,7 @@ pub(super) fn collect_package_json_scopes(
             .dependencies
             .iter()
             .chain(pkg.optional_dependencies.iter())
+            .chain(pkg.peer_dependencies.iter())
         {
             seeds.runtime.insert(name.clone());
             if let Some(real) = extract_npm_alias_name(spec) {
