@@ -101,7 +101,7 @@ pub fn parse(
         } else if fname == "Pipfile" {
             parse_pipfile(path, content, files, tracked_paths, &mut d04_seen, out);
         } else if fname.starts_with("requirements") && fname.ends_with(".txt") {
-            parse_requirements(path, fname, content, out);
+            parse_requirements(path, fname, content, files, tracked_paths, out);
         }
     }
 }
@@ -737,7 +737,14 @@ fn join_logical_lines(content: &str) -> Vec<String> {
     logical
 }
 
-fn parse_requirements(path: &str, fname: &str, content: &str, out: &mut ParsedSurface) {
+fn parse_requirements(
+    path: &str,
+    fname: &str,
+    content: &str,
+    files: &BTreeMap<String, String>,
+    tracked_paths: &HashSet<String>,
+    out: &mut ParsedSurface,
+) {
     let scope = if fname.to_ascii_lowercase().contains("dev") {
         Scope::Dev
     } else {
@@ -750,13 +757,16 @@ fn parse_requirements(path: &str, fname: &str, content: &str, out: &mut ParsedSu
             continue;
         }
 
-        // Handle pip source/index/editable option lines (including multi-flag and attached short flags).
+        // Handle pip source/index/editable/include option lines (including multi-flag and attached short flags).
         if line.starts_with('-') {
-            inspect_pip_option_line(path, line, scope, out);
+            inspect_pip_option_line(path, line, scope, files, tracked_paths, out);
             continue;
         }
 
-        let without_opts = strip_trailing_pip_options(line);
+        let (without_opts, trailing_opts) = split_requirement_and_trailing_opts(line);
+        if let Some(opts) = trailing_opts {
+            inspect_pip_option_line(path, opts, scope, files, tracked_paths, out);
+        }
         let spec = without_opts.split(';').next().unwrap_or("").trim();
         if spec.is_empty() {
             continue;
@@ -871,7 +881,42 @@ fn take_flag_value<'a>(
     None
 }
 
-fn inspect_pip_option_line(path: &str, line: &str, scope: Scope, out: &mut ParsedSurface) {
+fn resolve_relative_repo_path(base_file: &str, target: &str) -> Option<String> {
+    let t = target.trim();
+    let tb = t.as_bytes();
+    if t.is_empty()
+        || t.starts_with(['/', '\\'])
+        || (tb.len() >= 2 && tb[0].is_ascii_alphabetic() && tb[1] == b':')
+    {
+        return None;
+    }
+    let mut parts: Vec<&str> = Path::new(base_file)
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or("")
+        .split(['/', '\\'])
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    for comp in t.split(['/', '\\']) {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            seg => parts.push(seg),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn inspect_pip_option_line(
+    path: &str,
+    line: &str,
+    scope: Scope,
+    files: &BTreeMap<String, String>,
+    tracked_paths: &HashSet<String>,
+    out: &mut ParsedSurface,
+) {
     let tokens = tokenize_pip_options(line);
     let mut i = 0usize;
     while i < tokens.len() {
@@ -899,35 +944,75 @@ fn inspect_pip_option_line(path: &str, line: &str, scope: Scope, out: &mut Parse
                     format!("Non-standard Python find-links URL in {path}: {target}"),
                 );
             }
-        } else if let Some(target) = take_flag_value(&tokens, &mut i, &["--editable"], "-e")
-            && is_non_standard_py_url(target)
+        } else if let Some(target) = take_flag_value(&tokens, &mut i, &["--editable"], "-e") {
+            if is_non_standard_py_url(target) {
+                push_d04(
+                    out,
+                    extract_url_pkg_name(target),
+                    None,
+                    scope,
+                    path,
+                    format!("Non-standard editable Python requirement in {path}: {line}"),
+                );
+            }
+        } else if let Some(target) = take_flag_value(&tokens, &mut i, &["--requirement"], "-r")
+            .or_else(|| take_flag_value(&tokens, &mut i, &["--constraint"], "-c"))
         {
-            push_d04(
-                out,
-                extract_url_pkg_name(target),
-                None,
-                scope,
-                path,
-                format!("Non-standard editable Python requirement in {path}: {line}"),
-            );
+            if is_remote_py_file_url(target) || is_non_standard_py_url(target) {
+                push_d04(
+                    out,
+                    target.to_string(),
+                    None,
+                    scope,
+                    path,
+                    format!("Non-standard Python requirement include in {path}: {target}"),
+                );
+            } else {
+                let covered = resolve_relative_repo_path(path, target).is_some_and(|resolved| {
+                    Path::new(&resolved)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|f| f.starts_with("requirements") && f.ends_with(".txt"))
+                        && (files.contains_key(&resolved) || tracked_paths.contains(&resolved))
+                });
+                if !covered {
+                    push_unparseable_d03(
+                        out,
+                        Ecosystem::PyPi,
+                        path,
+                        format!(
+                            "Unsupported requirements include in {path}: {target} (not a tracked requirements*.txt file)"
+                        ),
+                    );
+                }
+            }
         }
         i += 1;
     }
 }
 
-fn strip_trailing_pip_options(line: &str) -> &str {
-    let mut end = line.len();
-    for flag in [
-        " --hash",
-        " --global-option",
-        " --install-option",
-        " --config-settings",
-    ] {
-        if let Some(idx) = line[..end].find(flag) {
-            end = idx;
+fn split_requirement_and_trailing_opts(line: &str) -> (&str, Option<&str>) {
+    let mut quote: Option<char> = None;
+    let mut ws_start: Option<usize> = None;
+    for (i, ch) in line.char_indices() {
+        if let Some(q) = quote {
+            if ch == q {
+                quote = None;
+            }
+        } else if matches!(ch, '"' | '\'') {
+            quote = Some(ch);
+            ws_start = None;
+        } else if ch.is_whitespace() {
+            ws_start.get_or_insert(i);
+        } else if ch == '-'
+            && let Some(ws) = ws_start
+        {
+            return (line[..ws].trim(), Some(line[i..].trim()));
+        } else {
+            ws_start = None;
         }
     }
-    line[..end].trim()
+    (line.trim(), None)
 }
 
 fn is_non_standard_py_url(spec: &str) -> bool {

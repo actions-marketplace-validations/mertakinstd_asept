@@ -3314,7 +3314,8 @@ fn fail_closed_unparseable_lockfiles_bom_utf16_pip_index_and_fleet_resilience() 
         "GHSA-utf16-py"
     );
 
-    // 4. requirements.txt --index-url / --extra-index-url / --find-links D04 (multi-flag, attached short flags, canonical PyPI allowed).
+    // 4. requirements.txt --index-url / --extra-index-url / --find-links / -r / -c / trailing flags.
+    server.add_simple_vuln("PyPI", "requests", "2.31.0", "GHSA-py-trailing", "HIGH");
     let pip_idx = make_repo(
         "pip-index-d04",
         &[(
@@ -3324,19 +3325,46 @@ fn fail_closed_unparseable_lockfiles_bom_utf16_pip_index_and_fleet_resilience() 
              -ihttps://evil2.example/simple\n\
              --index-url=\"https://private.example/simple\"\n\
              --no-index -f https://wheels.evil.example/dist/\n\
-             requests==2.32.3\n",
+             -r https://evil.example/reqs.txt\n\
+             requests==2.31.0 --extra-index-url https://inline-evil.example/simple\n\
+             clean-pkg==1.0.0 ; python_version >= \"3.10\" --hash=sha256:deadbeef\n",
         )],
     );
     let f_idx = check_findings(pip_idx.path(), &server, &cache, 1);
+    assert_no_rule(&f_idx, "D03");
+    assert_d01(&f_idx, "requests", "runtime", "blocking");
     assert_d04_packages(
         &f_idx,
         &[
+            "https://evil.example/reqs.txt",
             "https://evil.example/simple",
             "https://evil2.example/simple",
+            "https://inline-evil.example/simple",
             "https://private.example/simple",
             "https://wheels.evil.example/dist/",
         ],
     );
+
+    // 4b. requirements.txt -r/-c local include: non-requirements*.txt fails closed D03; tracked requirements-base.txt is clean.
+    for (label, line) in [
+        ("pip-inc-base", "-r base.txt\n"),
+        ("pip-inc-constraints", "-c constraints.txt\n"),
+    ] {
+        let r = make_repo(label, &[("requirements.txt", line)]);
+        assert_d03_at(
+            &check_findings(r.path(), &server, &cache, 1),
+            "unparseable-lockfile",
+            "requirements.txt",
+        );
+    }
+    let pip_tracked_inc = make_repo(
+        "pip-tracked-inc",
+        &[
+            ("requirements.txt", "-r requirements-base.txt\n"),
+            ("requirements-base.txt", "clean-pkg==1.0.0\n"),
+        ],
+    );
+    assert_exit(check_json(pip_tracked_inc.path(), &server, &cache), 0);
 
     // 5. Invalid raw binary bytes in a tracked lockfile -> D03 unparseable-lockfile (fail closed).
     let bin_repo = TempDir::new("binary-lock");
