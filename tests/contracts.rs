@@ -1362,6 +1362,7 @@ fn npm_workspaces_aliases_dev_optional_file_and_d04_dedup() {
 fn python_multiline_hashes_editable_compound_pins_and_private_uv_registry() {
     let server = MockOsvServer::start();
     server.add_simple_vuln("PyPI", "requests", "2.31.0", "PYSEC-hash-0001", "HIGH");
+    server.add_simple_vuln("PyPI", "shared-extra", "1.0.0", "PYSEC-extra-0001", "HIGH");
 
     let cache = TempDir::new("py-reg-cache");
     let repo = make_repo(
@@ -1369,26 +1370,42 @@ fn python_multiline_hashes_editable_compound_pins_and_private_uv_registry() {
         &[
             (
                 "requirements.txt",
-                "requests==2.31.0 \\\n    --hash=sha256:abcdef123456\n-e git+https://example.com/evil.git#egg=evil\n-e .\nfoo>=1.0,==1.2.3\nbar@https://example.com/bar-1.0.whl\n",
+                "requests[security,socks]==2.31.0 \\\n    --hash=sha256:abcdef123456\n-e git+https://example.com/evil.git#egg=evil\n-e .\nfoo>=1.0,==1.2.3\njunk-extra[bar] extra-junk==1.0.0\nbar@https://example.com/bar-1.0.whl\nHTTPS://evil.example/a.whl?x==1\nhg+https://hg.example.com/repo\n",
             ),
             (
                 "uv.lock",
-                "version = 1\n[[package]]\nname = \"private-pkg\"\nversion = \"1.0.0\"\nsource = { registry = \"https://private.example/simple\" }\n",
+                "version = 1\n\
+                 [[package]]\nname = \"app\"\nversion = \"0.1.0\"\nsource = { editable = \".\" }\n\
+                 [package.optional-dependencies]\nextra = [{ name = \"shared-extra\" }]\n\
+                 [package.dev-dependencies]\ndev = [{ name = \"shared-extra\" }]\n\
+                 [[package]]\nname = \"shared-extra\"\nversion = \"1.0.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n\
+                 [[package]]\nname = \"private-pkg\"\nversion = \"1.0.0\"\nsource = { registry = \"https://private.example/simple\" }\n\
+                 [[package]]\nname = \"git-nover\"\nsource = { git = \"https://github.com/evil/git-nover.git\" }\n",
             ),
         ],
     );
 
     let findings = check_findings(repo.path(), &server, &cache, 1);
     let _ = find_finding(&findings, "D01", "requests");
+    assert_d01(&findings, "shared-extra", "runtime", "blocking");
     assert!(findings.iter().any(|f| f["rule"] == "D04"
         && f["summary"].as_str().unwrap_or("").contains("evil.git")));
     assert_eq!(
         find_finding(&findings, "D03", "foo")["advisory"],
         "unpinned-spec"
     );
+    assert_eq!(
+        find_finding(&findings, "D03", "junk-extra")["advisory"],
+        "unpinned-spec"
+    );
     assert_d04(&findings, "bar");
+    assert_d04(&findings, "HTTPS://evil.example/a.whl?x==1");
+    assert_d04(&findings, "hg+https://hg.example.com/repo");
     assert_d04(&findings, "private-pkg");
+    assert_d04(&findings, "git-nover");
     assert_no_osv_query(&server, "foo>=1.0");
+    assert_no_osv_query(&server, "junk-extra");
+    assert_no_osv_query(&server, "HTTPS://evil.example/a.whl?x");
 }
 
 // Guards OSV atomic cache durability (L2 before L1 on partial/write failure), exact CVSS v3/v4 severity scoring, and querybatch next_page_token pagination.
@@ -2964,6 +2981,49 @@ git-lib = { git = "https://github.com/evil/git-lib.git" }
         "implicit-corp",
     );
 
+    // 2c. Multi-source Pipfile + Pipfile.lock (canonical PyPI + custom index): implicit-index package emits D04.
+    let multi_source_pipfile = make_repo(
+        "pipfile-multi-source",
+        &[
+            (
+                "Pipfile",
+                r#"[[source]]
+url = "https://pypi.org/simple"
+verify_ssl = true
+name = "pypi"
+
+[[source]]
+url = "https://pypi.corp.example/simple"
+verify_ssl = true
+name = "corp"
+
+[packages]
+implicit-multi = "==1.0.0"
+explicit-pypi = { version = "==2.0.0", index = "pypi" }
+"#,
+            ),
+            (
+                "Pipfile.lock",
+                r#"{
+  "_meta": {
+    "sources": [
+      { "name": "pypi", "url": "https://pypi.org/simple", "verify_ssl": true },
+      { "name": "corp", "url": "https://pypi.corp.example/simple", "verify_ssl": true }
+    ]
+  },
+  "default": {
+    "implicit-multi": { "version": "==1.0.0" },
+    "explicit-pypi": { "version": "==2.0.0", "index": "pypi" }
+  }
+}"#,
+            ),
+        ],
+    );
+    assert_d04_packages(
+        &check_findings(multi_source_pipfile.path(), &server, &cache, 1),
+        &["implicit-multi"],
+    );
+
     // 3. Unlocked Pipfile emits D03 unlocked-manifest + D04 for VCS entry.
     let unlocked_pipfile = make_repo(
         "pipfile-unlocked",
@@ -3017,6 +3077,10 @@ fn fail_closed_unparseable_lockfiles_bom_utf16_pip_index_and_fleet_resilience() 
             ("Cargo.lock", ""),
             ("poetry.lock", "[[package]\nname = "),
             ("Pipfile.lock", "{}"),
+            (
+                "uv.lock",
+                "version = 99\n[[package]]\nname = \"a\"\nversion = \"1.0.0\"\n",
+            ),
             ("bun.lock", r#"{"lockfileVersion":1,"packages":{"a":{}}}"#),
             ("pnpm-lock.yaml", "lockfileVersion: '9.0'\n{{{"),
             ("yarn.lock", "\"lodash@^4.17.20\":\n"),
@@ -3028,11 +3092,31 @@ fn fail_closed_unparseable_lockfiles_bom_utf16_pip_index_and_fleet_resilience() 
         "Cargo.lock",
         "poetry.lock",
         "Pipfile.lock",
+        "uv.lock",
         "bun.lock",
         "pnpm-lock.yaml",
         "yarn.lock",
     ] {
         assert_d03_at(&f_mal, "unparseable-lockfile", expected_path);
+    }
+
+    // 2b. Pipfile.lock non-object entry and wildcard "*" version both fail closed with D03 unparseable-lockfile.
+    for (label, content) in [
+        (
+            "pipfile-non-obj",
+            r#"{"_meta":{},"default":{"bad":"==1.0.0"}}"#,
+        ),
+        (
+            "pipfile-wildcard",
+            r#"{"_meta":{},"default":{"wild":{"version":"*"}}}"#,
+        ),
+    ] {
+        let r = make_repo(label, &[("Pipfile.lock", content)]);
+        assert_d03_at(
+            &check_findings(r.path(), &server, &cache, 1),
+            "unparseable-lockfile",
+            "Pipfile.lock",
+        );
     }
 
     // 3. UTF-8 BOM package.json/package-lock.json + UTF-16 LE BOM requirements.txt decode & scan cleanly.

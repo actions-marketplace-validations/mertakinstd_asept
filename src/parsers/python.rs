@@ -1,16 +1,28 @@
 use crate::ir::{Dependency, Ecosystem, LocalFinding, RuleId, Scope, Severity};
 use crate::parsers::common::{
     ParsedSurface, has_any_sibling_or_ancestor_file, has_sibling_file, push_unlocked_d03,
-    push_unparseable_d03,
+    push_unparseable_d03, starts_with_ignore_ascii_case,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 const PIPFILE_VCS_KEYS: &[&str] = &["git", "hg", "svn", "bzr", "uri"];
+const NON_STANDARD_PY_SCHEMES: &[&str] = &[
+    "git+", "hg+", "svn+", "bzr+", "http://", "https://", "ssh://", "ftp://",
+];
+
+fn has_non_standard_py_scheme(s: &str) -> bool {
+    let trimmed = s.trim();
+    NON_STANDARD_PY_SCHEMES
+        .iter()
+        .any(|scheme| starts_with_ignore_ascii_case(trimmed, scheme))
+}
 
 fn is_canonical_pypi_url(url: &str) -> bool {
-    url.trim().to_ascii_lowercase().trim_end_matches('/') == "https://pypi.org/simple"
+    url.trim()
+        .trim_end_matches('/')
+        .eq_ignore_ascii_case("https://pypi.org/simple")
 }
 
 #[derive(Debug, Deserialize)]
@@ -27,6 +39,8 @@ struct UvPackage {
     source: Option<toml::Value>,
     #[serde(default)]
     dependencies: Vec<UvDepRef>,
+    #[serde(default, rename = "optional-dependencies")]
+    optional_dependencies: HashMap<String, Vec<UvDepRef>>,
     #[serde(default, rename = "dev-dependencies")]
     dev_dependencies: HashMap<String, Vec<UvDepRef>>,
 }
@@ -112,12 +126,12 @@ fn parse_uv_lock(path: &str, content: &str, out: &mut ParsedSurface) {
             return;
         }
     };
-    if lock.version.is_none() && lock.package.is_empty() {
+    if lock.version.as_ref().and_then(toml::Value::as_integer) != Some(1) {
         push_unparseable_d03(
             out,
             Ecosystem::PyPi,
             path,
-            format!("Empty or malformed uv.lock ({path})"),
+            format!("Unsupported or missing uv.lock version ({path}): expected version = 1"),
         );
         return;
     }
@@ -133,6 +147,11 @@ fn parse_uv_lock(path: &str, content: &str, out: &mut ParsedSurface) {
         if is_local_uv_source(pkg.source.as_ref()) {
             for dep in &pkg.dependencies {
                 runtime_seeds.insert(dep.name.clone());
+            }
+            for group in pkg.optional_dependencies.values() {
+                for dep in group {
+                    runtime_seeds.insert(dep.name.clone());
+                }
             }
             for group in pkg.dev_dependencies.values() {
                 for dep in group {
@@ -167,13 +186,11 @@ fn parse_uv_lock(path: &str, content: &str, out: &mut ParsedSurface) {
         }
     }
 
+    let mut unparseable_emitted = false;
     for (idx, pkg) in lock.package.iter().enumerate() {
         if is_local_uv_source(pkg.source.as_ref()) {
             continue;
         }
-        let Some(version) = pkg.version.clone() else {
-            continue;
-        };
         let scope = scopes.get(&idx).copied().unwrap_or(Scope::Runtime);
         let is_non_standard = pkg
             .source
@@ -188,25 +205,40 @@ fn parse_uv_lock(path: &str, content: &str, out: &mut ParsedSurface) {
                         .is_some_and(|reg| !is_canonical_pypi_url(reg))
             });
 
+        let version = pkg.version.clone().filter(|v| !v.trim().is_empty());
+
         if is_non_standard {
             push_d04(
                 out,
                 pkg.name.clone(),
-                Some(version.clone()),
+                version.clone(),
                 scope,
                 path,
                 format!("Non-standard Python source in {path} for {}", pkg.name),
             );
         }
 
-        out.deps.push(Dependency {
-            ecosystem: Ecosystem::PyPi,
-            name: pkg.name.clone(),
-            version: Some(version),
-            commit: None,
-            scope,
-            manifest_path: path.to_string(),
-        });
+        if let Some(version) = version {
+            out.deps.push(Dependency {
+                ecosystem: Ecosystem::PyPi,
+                name: pkg.name.clone(),
+                version: Some(version),
+                commit: None,
+                scope,
+                manifest_path: path.to_string(),
+            });
+        } else if !is_non_standard && !unparseable_emitted {
+            push_unparseable_d03(
+                out,
+                Ecosystem::PyPi,
+                path,
+                format!(
+                    "Malformed uv.lock ({path}): package '{}' missing version",
+                    pkg.name
+                ),
+            );
+            unparseable_emitted = true;
+        }
     }
 }
 
@@ -314,13 +346,10 @@ fn classify_pipfile_entry<'a>(
             None if !idx.eq_ignore_ascii_case("pypi") => Some(idx),
             None => None,
         },
-        None => {
-            if !sources.is_empty() && !sources.values().any(|u| is_canonical_pypi_url(u)) {
-                sources.values().next().map(String::as_str)
-            } else {
-                None
-            }
-        }
+        None => sources
+            .values()
+            .find(|u| !is_canonical_pypi_url(u))
+            .map(String::as_str),
     };
     PipfileEntryKind::External {
         non_std_source: vcs_url.or(remote_file).or(non_std_index),
@@ -384,6 +413,7 @@ fn parse_pipfile_lock(
     }
 
     let mut default_seen: HashSet<String> = HashSet::new();
+    let mut unparseable_emitted = false;
 
     for (section_key, scope) in [("default", Scope::Runtime), ("develop", Scope::Dev)] {
         let Some(section) = doc.get(section_key).and_then(|v| v.as_object()) else {
@@ -391,6 +421,15 @@ fn parse_pipfile_lock(
         };
         for (name, val) in section {
             let Some(entry) = val.as_object() else {
+                if !unparseable_emitted {
+                    push_unparseable_d03(
+                        out,
+                        Ecosystem::PyPi,
+                        path,
+                        format!("Malformed Pipfile.lock ({path}): entry '{name}' is not an object"),
+                    );
+                    unparseable_emitted = true;
+                }
                 continue;
             };
             let lower_name = name.to_ascii_lowercase();
@@ -415,6 +454,7 @@ fn parse_pipfile_lock(
                 default_seen.insert(lower_name.clone());
             }
 
+            let is_vcs_or_url = vcs_url.is_some() || file_val.is_some_and(is_remote_py_file_url);
             let concrete_ver = entry
                 .get("version")
                 .and_then(|v| v.as_str())
@@ -442,6 +482,16 @@ fn parse_pipfile_lock(
                     scope,
                     manifest_path: path.to_string(),
                 });
+            } else if !is_vcs_or_url && !unparseable_emitted {
+                push_unparseable_d03(
+                    out,
+                    Ecosystem::PyPi,
+                    path,
+                    format!(
+                        "Malformed Pipfile.lock ({path}): entry '{name}' missing exact version"
+                    ),
+                );
+                unparseable_emitted = true;
             }
         }
     }
@@ -533,12 +583,9 @@ fn parse_pipfile(
 }
 
 fn is_remote_py_file_url(url: &str) -> bool {
-    let u = url.trim().to_ascii_lowercase();
-    u.starts_with("git+")
-        || u.starts_with("hg+")
-        || u.starts_with("svn+")
-        || u.starts_with("bzr+")
-        || (u.contains("://") && !u.starts_with("file://"))
+    let u = url.trim();
+    has_non_standard_py_scheme(u)
+        || (u.contains("://") && !starts_with_ignore_ascii_case(u, "file://"))
 }
 
 fn strip_pipfile_exact_version(raw: &str) -> Option<String> {
@@ -548,7 +595,7 @@ fn strip_pipfile_exact_version(raw: &str) -> Option<String> {
         .or_else(|| trimmed.strip_prefix("=="))
         .unwrap_or(trimmed)
         .trim();
-    if ver.is_empty() || ver.contains('*') || ver.contains([',', '<', '>', '!', '~']) {
+    if ver.is_empty() || ver.contains('*') || ver.contains([',', '<', '>', '!', '~', '=']) {
         return None;
     }
     Some(ver.to_string())
@@ -884,15 +931,11 @@ fn strip_trailing_pip_options(line: &str) -> &str {
 }
 
 fn is_non_standard_py_url(spec: &str) -> bool {
-    if spec.contains("git+") || spec.starts_with("http://") || spec.starts_with("https://") {
+    if has_non_standard_py_scheme(spec) {
         return true;
     }
     if let Some((_, rhs)) = spec.split_once('@') {
-        let rhs_trimmed = rhs.trim();
-        return rhs_trimmed.starts_with("http://")
-            || rhs_trimmed.starts_with("https://")
-            || rhs_trimmed.starts_with("git+")
-            || rhs_trimmed.starts_with("ssh://");
+        return has_non_standard_py_scheme(rhs);
     }
     false
 }
@@ -900,19 +943,41 @@ fn is_non_standard_py_url(spec: &str) -> bool {
 fn extract_url_pkg_name(spec: &str) -> String {
     if let Some((lhs, _)) = spec.split_once('@') {
         let name = strip_extras(lhs).trim();
-        if !name.is_empty() && !name.contains("://") && !name.starts_with("git+") {
+        if !name.is_empty() && !name.contains("://") && !has_non_standard_py_scheme(name) {
             return name.to_string();
         }
     }
     spec.to_string()
 }
 
+fn is_valid_pep508_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && last.is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_valid_pep508_target(lhs: &str) -> bool {
+    let trimmed = lhs.trim();
+    if let Some((name, rest)) = trimmed.split_once('[') {
+        let Some(extras) = rest.strip_suffix(']') else {
+            return false;
+        };
+        is_valid_pep508_name(name.trim())
+            && extras.split(',').all(|e| is_valid_pep508_name(e.trim()))
+    } else {
+        is_valid_pep508_name(trimmed)
+    }
+}
+
 fn split_exact_pin(spec: &str) -> Option<(&str, &str)> {
     let (lhs, rhs) = spec.split_once("===").or_else(|| spec.split_once("=="))?;
-    if lhs.contains(['<', '>', '!', '~', '=', ',']) {
-        return None;
-    }
-    if rhs.contains([',', '<', '>', '!', '~', '=']) {
+    if !is_valid_pep508_target(lhs) || rhs.contains([',', '<', '>', '!', '~', '=']) {
         return None;
     }
     Some((lhs, rhs))
