@@ -1898,6 +1898,61 @@ fn policy_cascade_profiles_fleet_skip_and_config_errors() {
             0,
         );
         assert_eq!(first_repo_findings(&out_linked)[0]["status"], "observe");
+
+        // Dangling symlink at ASEPT_CONFIG -> exit 2.
+        let dangling_global = cfg_dir.path().join("dangling-global.toml");
+        symlink(&dangling_target, &dangling_global).expect("create dangling ASEPT_CONFIG symlink");
+        run_env_expect(
+            &["check", repo_a.to_str().unwrap()],
+            &server,
+            &cache,
+            &[("ASEPT_CONFIG", dangling_global.to_str().unwrap())],
+            2,
+        );
+
+        // XDG_CONFIG_HOME/asept/policy.toml (with ASEPT_CONFIG unset):
+        // dangling symlink -> exit 2, directory -> exit 2, valid symlink -> works.
+        let run_xdg = |xdg_root: &Path, repo: &Path, expected: i32| -> Output {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_asept"));
+            cmd.args(["check", repo.to_str().unwrap(), "--json"])
+                .env("ASEPT_OSV_URL", server.url())
+                .env("ASEPT_CACHE_DIR", cache.path())
+                .env("ASEPT_OSV_RETRY_MS", "1")
+                .env("ASEPT_STATE_DIR", cache.path().join("_isolated_state"))
+                .env("XDG_CONFIG_HOME", xdg_root)
+                .env_remove("ASEPT_CONFIG")
+                .env_remove("ASEPT_TODAY_UTC");
+            assert_exit(
+                cmd.output().expect("run asept with XDG_CONFIG_HOME"),
+                expected,
+            )
+        };
+
+        let xdg_dangling = TempDir::new("xdg-dangling");
+        fs::create_dir_all(xdg_dangling.path().join("asept")).unwrap();
+        symlink(
+            &dangling_target,
+            xdg_dangling.path().join("asept/policy.toml"),
+        )
+        .expect("create dangling xdg policy.toml");
+        run_xdg(xdg_dangling.path(), &repo_a, 2);
+
+        // Dangling parent directory symlink (`$XDG_CONFIG_HOME/asept -> nonexistent`) -> exit 2.
+        let xdg_dangling_dir = TempDir::new("xdg-dangling-dir");
+        symlink(&dangling_target, xdg_dangling_dir.path().join("asept"))
+            .expect("create dangling xdg asept dir");
+        run_xdg(xdg_dangling_dir.path(), &repo_a, 2);
+
+        let xdg_dir_cfg = TempDir::new("xdg-dir-cfg");
+        fs::create_dir_all(xdg_dir_cfg.path().join("asept/policy.toml")).unwrap();
+        run_xdg(xdg_dir_cfg.path(), &repo_a, 2);
+
+        let xdg_valid_sym = TempDir::new("xdg-valid-sym");
+        fs::create_dir_all(xdg_valid_sym.path().join("asept")).unwrap();
+        symlink(&global_cfg, xdg_valid_sym.path().join("asept/policy.toml"))
+            .expect("create valid xdg policy.toml symlink");
+        let out_xdg_sym = run_xdg(xdg_valid_sym.path(), &repo_b, 0);
+        assert_eq!(first_repo_findings(&out_xdg_sym)[0]["status"], "observe");
     }
 }
 

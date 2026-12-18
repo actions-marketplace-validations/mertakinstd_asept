@@ -4,10 +4,10 @@ use crate::store::{
 };
 use globset::{Glob, GlobMatcher};
 use serde::Deserialize;
-use serde::de::DeserializeOwned;
 use std::env;
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::io::ErrorKind;
+use std::path::{Component, Path};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_CACHE_TTL_HOURS: u64 = 12;
@@ -452,7 +452,54 @@ fn normalize_repo_path(repo_root: &Path) -> (String, String) {
     (full, base)
 }
 
-fn read_toml_file<T: DeserializeOwned>(path: &Path) -> Result<T, AseptError> {
+fn check_global_ancestors(path: &Path) -> Result<(), AseptError> {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.as_os_str().is_empty() {
+            break;
+        }
+        match fs::symlink_metadata(dir) {
+            Ok(_) => {
+                let meta = fs::metadata(dir)
+                    .map_err(|e| AseptError::Io(format!("metadata {}: {e}", dir.display())))?;
+                if !meta.is_dir() {
+                    return Err(AseptError::Config(format!(
+                        "global config parent path is not a directory: {}",
+                        dir.display()
+                    )));
+                }
+                break;
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => cur = dir.parent(),
+            Err(e) => return Err(AseptError::Io(format!("metadata {}: {e}", dir.display()))),
+        }
+    }
+    Ok(())
+}
+
+fn read_global_toml(path: &Path, required: bool) -> Result<GlobalConfigFile, AseptError> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            if required {
+                return Err(AseptError::Config(format!(
+                    "ASEPT_CONFIG file does not exist: {}",
+                    path.display()
+                )));
+            }
+            check_global_ancestors(path)?;
+            return Ok(GlobalConfigFile::default());
+        }
+        Err(e) => return Err(AseptError::Io(format!("metadata {}: {e}", path.display()))),
+        Ok(_) => {}
+    }
+    let meta = fs::metadata(path)
+        .map_err(|e| AseptError::Io(format!("metadata {}: {e}", path.display())))?;
+    if !meta.is_file() {
+        return Err(AseptError::Config(format!(
+            "global config path is not a regular file: {}",
+            path.display()
+        )));
+    }
     let raw = fs::read_to_string(path)
         .map_err(|e| AseptError::Io(format!("read {}: {e}", path.display())))?;
     toml::from_str(&raw).map_err(|e| AseptError::Config(format!("invalid {}: {e}", path.display())))
@@ -463,14 +510,7 @@ fn load_global_config() -> Result<GlobalConfigFile, AseptError> {
         if explicit.is_empty() {
             return Ok(GlobalConfigFile::default());
         }
-        let path = PathBuf::from(&explicit);
-        if !path.exists() {
-            return Err(AseptError::Config(format!(
-                "ASEPT_CONFIG file does not exist: {}",
-                path.display()
-            )));
-        }
-        return read_toml_file(&path);
+        return read_global_toml(Path::new(&explicit), true);
     }
 
     let Some(path) = resolve_xdg_dir("", "XDG_CONFIG_HOME", &[".config", "asept"])
@@ -479,10 +519,7 @@ fn load_global_config() -> Result<GlobalConfigFile, AseptError> {
     else {
         return Ok(GlobalConfigFile::default());
     };
-    if !path.exists() {
-        return Ok(GlobalConfigFile::default());
-    }
-    read_toml_file(&path)
+    read_global_toml(&path, false)
 }
 
 fn load_local_config(repo_root: &Path) -> Result<LocalConfigFile, AseptError> {
