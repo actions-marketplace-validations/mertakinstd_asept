@@ -106,11 +106,20 @@ pub fn parse(
     }
 }
 
+const UV_LOCAL_KEYS: &[&str] = &["editable", "virtual", "directory"];
+
 fn is_local_uv_source(source: Option<&toml::Value>) -> bool {
     let Some(tbl) = source.and_then(|v| v.as_table()) else {
         return false;
     };
-    tbl.contains_key("editable") || tbl.contains_key("virtual") || tbl.contains_key("directory")
+    !tbl.contains_key("git")
+        && !tbl.contains_key("url")
+        && !tbl.contains_key("registry")
+        && UV_LOCAL_KEYS.iter().any(|k| tbl.contains_key(*k))
+        && UV_LOCAL_KEYS.iter().filter_map(|k| tbl.get(*k)).all(|v| {
+            v.as_str()
+                .is_some_and(|s| !s.trim().is_empty() && !is_remote_py_file_url(s))
+        })
 }
 
 fn parse_uv_lock(path: &str, content: &str, out: &mut ParsedSurface) {
@@ -199,10 +208,16 @@ fn parse_uv_lock(path: &str, content: &str, out: &mut ParsedSurface) {
             .is_some_and(|tbl| {
                 tbl.contains_key("git")
                     || tbl.contains_key("url")
-                    || tbl
-                        .get("registry")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|reg| !is_canonical_pypi_url(reg))
+                    || (tbl.contains_key("registry")
+                        && !tbl
+                            .get("registry")
+                            .and_then(toml::Value::as_str)
+                            .is_some_and(is_canonical_pypi_url))
+                    || UV_LOCAL_KEYS.iter().any(|k| {
+                        tbl.get(*k)
+                            .and_then(toml::Value::as_str)
+                            .is_some_and(is_remote_py_file_url)
+                    })
             });
 
         let version = pkg.version.clone().filter(|v| !v.trim().is_empty());
@@ -242,6 +257,25 @@ fn parse_uv_lock(path: &str, content: &str, out: &mut ParsedSurface) {
     }
 }
 
+fn is_supported_poetry_lock_version(metadata: Option<&toml::Value>) -> bool {
+    let Some(ver) = metadata
+        .and_then(toml::Value::as_table)
+        .and_then(|m| m.get("lock-version"))
+        .and_then(toml::Value::as_str)
+    else {
+        return false;
+    };
+    let mut parts = ver.trim().split('.');
+    let (Some(major), Some(minor), None) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !major.is_empty()
+        && !minor.is_empty()
+        && major.bytes().all(|b| b.is_ascii_digit())
+        && minor.bytes().all(|b| b.is_ascii_digit())
+        && matches!(major.parse::<u32>(), Ok(1 | 2))
+}
+
 fn parse_poetry_lock(path: &str, content: &str, out: &mut ParsedSurface) {
     let lock = match toml::from_str::<PoetryLock>(content) {
         Ok(lock) => lock,
@@ -255,16 +289,19 @@ fn parse_poetry_lock(path: &str, content: &str, out: &mut ParsedSurface) {
             return;
         }
     };
-    if lock.metadata.is_none() && lock.package.is_empty() {
+    if !is_supported_poetry_lock_version(lock.metadata.as_ref()) {
         push_unparseable_d03(
             out,
             Ecosystem::PyPi,
             path,
-            format!("Empty or malformed poetry.lock ({path})"),
+            format!(
+                "Unsupported or missing poetry.lock metadata.lock-version ({path}): expected 1.x or 2.x"
+            ),
         );
         return;
     }
 
+    let mut unparseable_emitted = false;
     for pkg in lock.package {
         let scope = if !pkg.groups.is_empty() {
             if pkg.groups.iter().any(|g| g == "main") {
@@ -281,7 +318,9 @@ fn parse_poetry_lock(path: &str, content: &str, out: &mut ParsedSurface) {
         let source_type = pkg.source.as_ref().and_then(|s| s.source_type.as_deref());
         let source_url = pkg.source.as_ref().and_then(|s| s.url.as_deref());
 
-        if matches!(source_type, Some("directory" | "file")) {
+        if matches!(source_type, Some("directory" | "file"))
+            && source_url.is_some_and(|u| !u.trim().is_empty() && !is_remote_py_file_url(u))
+        {
             continue;
         }
 
@@ -294,11 +333,13 @@ fn parse_poetry_lock(path: &str, content: &str, out: &mut ParsedSurface) {
             },
         };
 
+        let version = pkg.version.filter(|v| !v.trim().is_empty());
+
         if is_non_standard {
             push_d04(
                 out,
                 pkg.name.clone(),
-                pkg.version.clone(),
+                version.clone(),
                 scope,
                 path,
                 format!(
@@ -309,7 +350,7 @@ fn parse_poetry_lock(path: &str, content: &str, out: &mut ParsedSurface) {
             );
         }
 
-        if let Some(version) = pkg.version.filter(|v| !v.trim().is_empty()) {
+        if let Some(version) = version {
             out.deps.push(Dependency {
                 ecosystem: Ecosystem::PyPi,
                 name: pkg.name,
@@ -318,6 +359,17 @@ fn parse_poetry_lock(path: &str, content: &str, out: &mut ParsedSurface) {
                 scope,
                 manifest_path: path.to_string(),
             });
+        } else if !is_non_standard && !unparseable_emitted {
+            push_unparseable_d03(
+                out,
+                Ecosystem::PyPi,
+                path,
+                format!(
+                    "Malformed poetry.lock ({path}): package '{}' missing version",
+                    pkg.name
+                ),
+            );
+            unparseable_emitted = true;
         }
     }
 }
@@ -332,7 +384,7 @@ fn classify_pipfile_entry<'a>(
     file_val: Option<&'a str>,
     has_path: bool,
     index: Option<&'a str>,
-    sources: &'a BTreeMap<String, String>,
+    sources: &'a [(Option<String>, String)],
 ) -> PipfileEntryKind<'a> {
     let remote_file = file_val.filter(|u| is_remote_py_file_url(u));
     let is_local_file = file_val.is_some() && remote_file.is_none();
@@ -340,16 +392,30 @@ fn classify_pipfile_entry<'a>(
         return PipfileEntryKind::LocalSkip;
     }
     let non_std_index = match index {
-        Some(idx) => match sources.get(idx) {
-            Some(url) if !is_canonical_pypi_url(url) => Some(url.as_str()),
-            Some(_) => None,
-            None if !idx.eq_ignore_ascii_case("pypi") => Some(idx),
-            None => None,
-        },
+        Some(idx) => {
+            let mut matched = false;
+            let mut bad_url = None;
+            for (name, url) in sources {
+                if name.as_deref() == Some(idx) {
+                    matched = true;
+                    if !is_canonical_pypi_url(url) {
+                        bad_url = Some(url.as_str());
+                        break;
+                    }
+                }
+            }
+            if bad_url.is_some() {
+                bad_url
+            } else if !matched && !idx.eq_ignore_ascii_case("pypi") {
+                Some(idx)
+            } else {
+                None
+            }
+        }
         None => sources
-            .values()
-            .find(|u| !is_canonical_pypi_url(u))
-            .map(String::as_str),
+            .iter()
+            .find(|(_, u)| !is_canonical_pypi_url(u))
+            .map(|(_, u)| u.as_str()),
     };
     PipfileEntryKind::External {
         non_std_source: vcs_url.or(remote_file).or(non_std_index),
@@ -396,23 +462,22 @@ fn parse_pipfile_lock(
         return;
     }
 
-    let mut sources: BTreeMap<String, String> = BTreeMap::new();
+    let mut sources: Vec<(Option<String>, String)> = Vec::new();
     if let Some(arr) = doc
         .get("_meta")
         .and_then(|m| m.get("sources"))
         .and_then(|s| s.as_array())
     {
         for src in arr {
-            if let (Some(name), Some(url)) = (
-                src.get("name").and_then(|v| v.as_str()),
-                src.get("url").and_then(|v| v.as_str()),
-            ) {
-                sources.insert(name.to_string(), url.to_string());
+            if let Some(url) = src.get("url").and_then(|v| v.as_str()) {
+                let name = src.get("name").and_then(|v| v.as_str()).map(str::to_string);
+                sources.push((name, url.to_string()));
             }
         }
     }
 
-    let mut default_seen: HashSet<String> = HashSet::new();
+    let mut default_versions: HashSet<(String, String)> = HashSet::new();
+    let mut default_d04: HashSet<(String, String)> = HashSet::new();
     let mut unparseable_emitted = false;
 
     for (section_key, scope) in [("default", Scope::Runtime), ("develop", Scope::Dev)] {
@@ -433,9 +498,6 @@ fn parse_pipfile_lock(
                 continue;
             };
             let lower_name = name.to_ascii_lowercase();
-            if scope == Scope::Dev && default_seen.contains(&lower_name) {
-                continue;
-            }
 
             let vcs_url = PIPFILE_VCS_KEYS
                 .iter()
@@ -450,30 +512,40 @@ fn parse_pipfile_lock(
                 continue;
             };
 
-            if scope == Scope::Runtime {
-                default_seen.insert(lower_name.clone());
-            }
-
             let is_vcs_or_url = vcs_url.is_some() || file_val.is_some_and(is_remote_py_file_url);
             let concrete_ver = entry
                 .get("version")
                 .and_then(|v| v.as_str())
                 .and_then(strip_pipfile_exact_version);
 
-            if let Some(src_desc) = non_std_source
-                && d04_seen.insert((lower_name, scope))
-            {
-                push_d04(
-                    out,
-                    name.clone(),
-                    concrete_ver.clone(),
-                    scope,
-                    path,
-                    format!("Non-standard Pipfile.lock source ({src_desc}) in {path} for {name}"),
-                );
+            if let Some(src_desc) = non_std_source {
+                let d04_key = (lower_name.clone(), src_desc.to_string());
+                let dup_in_default = scope == Scope::Dev && default_d04.contains(&d04_key);
+                if scope == Scope::Runtime {
+                    default_d04.insert(d04_key);
+                }
+                let inserted = d04_seen.insert((lower_name.clone(), scope));
+                if !dup_in_default && inserted {
+                    push_d04(
+                        out,
+                        name.clone(),
+                        concrete_ver.clone(),
+                        scope,
+                        path,
+                        format!(
+                            "Non-standard Pipfile.lock source ({src_desc}) in {path} for {name}"
+                        ),
+                    );
+                }
             }
 
             if let Some(version) = concrete_ver {
+                let ver_key = (lower_name, version.clone());
+                if scope == Scope::Runtime {
+                    default_versions.insert(ver_key);
+                } else if default_versions.contains(&ver_key) {
+                    continue;
+                }
                 out.deps.push(Dependency {
                     ecosystem: Ecosystem::PyPi,
                     name: name.clone(),
@@ -518,14 +590,12 @@ fn parse_pipfile(
         }
     };
 
-    let mut sources: BTreeMap<String, String> = BTreeMap::new();
+    let mut sources: Vec<(Option<String>, String)> = Vec::new();
     if let Some(arr) = doc.get("source").and_then(|s| s.as_array()) {
         for src in arr {
-            if let (Some(name), Some(url)) = (
-                src.get("name").and_then(|v| v.as_str()),
-                src.get("url").and_then(|v| v.as_str()),
-            ) {
-                sources.insert(name.to_string(), url.to_string());
+            if let Some(url) = src.get("url").and_then(|v| v.as_str()) {
+                let name = src.get("name").and_then(|v| v.as_str()).map(str::to_string);
+                sources.push((name, url.to_string()));
             }
         }
     }
@@ -722,8 +792,13 @@ fn join_logical_lines(content: &str) -> Vec<String> {
     let mut logical = Vec::new();
     let mut current = String::new();
     for raw_line in content.lines() {
-        let trimmed_end = raw_line.trim_end();
-        if let Some(without_slash) = trimmed_end.strip_suffix('\\') {
+        if raw_line.trim_start().starts_with('#') {
+            if !current.is_empty() {
+                logical.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if let Some(without_slash) = raw_line.strip_suffix('\\') {
             current.push_str(without_slash);
             current.push(' ');
         } else {
@@ -847,23 +922,26 @@ fn tokenize_pip_options(line: &str) -> Vec<String> {
 fn take_flag_value<'a>(
     tokens: &'a [String],
     idx: &mut usize,
-    long_flags: &[&str],
+    long_flags: &[(&str, &str)],
     short_flag: &str,
 ) -> Option<&'a str> {
     let tok = tokens[*idx].as_str();
-    for &lf in long_flags {
-        if let Some(rest) = tok.strip_prefix(lf) {
-            if let Some(val) = rest.strip_prefix('=') {
+    let (flag_name, eq_val) = match tok.split_once('=') {
+        Some((f, v)) => (f, Some(v)),
+        None => (tok, None),
+    };
+    for &(canonical, min_prefix) in long_flags {
+        if flag_name.len() >= min_prefix.len() && canonical.starts_with(flag_name) {
+            if let Some(val) = eq_val {
                 let v = val.trim();
                 return (!v.is_empty()).then_some(v);
             }
-            if rest.is_empty()
-                && let Some(next) = tokens.get(*idx + 1)
-            {
+            if let Some(next) = tokens.get(*idx + 1) {
                 *idx += 1;
                 let v = next.trim();
                 return (!v.is_empty()).then_some(v);
             }
+            return None;
         }
     }
     if let Some(rest) = tok.strip_prefix(short_flag) {
@@ -920,9 +998,16 @@ fn inspect_pip_option_line(
     let tokens = tokenize_pip_options(line);
     let mut i = 0usize;
     while i < tokens.len() {
-        if let Some(url) =
-            take_flag_value(&tokens, &mut i, &["--extra-index-url", "--index-url"], "-i")
-        {
+        if let Some(url) = take_flag_value(
+            &tokens,
+            &mut i,
+            &[
+                ("--extra-index-url", "--ex"),
+                ("--index-url", "--i"),
+                ("--pypi-url", "--py"),
+            ],
+            "-i",
+        ) {
             if !is_canonical_pypi_url(url) {
                 push_d04(
                     out,
@@ -933,7 +1018,9 @@ fn inspect_pip_option_line(
                     format!("Non-standard Python index URL in {path}: {url}"),
                 );
             }
-        } else if let Some(target) = take_flag_value(&tokens, &mut i, &["--find-links"], "-f") {
+        } else if let Some(target) =
+            take_flag_value(&tokens, &mut i, &[("--find-links", "--f")], "-f")
+        {
             if is_remote_py_file_url(target) {
                 push_d04(
                     out,
@@ -944,7 +1031,9 @@ fn inspect_pip_option_line(
                     format!("Non-standard Python find-links URL in {path}: {target}"),
                 );
             }
-        } else if let Some(target) = take_flag_value(&tokens, &mut i, &["--editable"], "-e") {
+        } else if let Some(target) =
+            take_flag_value(&tokens, &mut i, &[("--editable", "--ed")], "-e")
+        {
             if is_non_standard_py_url(target) {
                 push_d04(
                     out,
@@ -955,8 +1044,9 @@ fn inspect_pip_option_line(
                     format!("Non-standard editable Python requirement in {path}: {line}"),
                 );
             }
-        } else if let Some(target) = take_flag_value(&tokens, &mut i, &["--requirement"], "-r")
-            .or_else(|| take_flag_value(&tokens, &mut i, &["--constraint"], "-c"))
+        } else if let Some(target) =
+            take_flag_value(&tokens, &mut i, &[("--requirement", "--requirem")], "-r")
+                .or_else(|| take_flag_value(&tokens, &mut i, &[("--constraint", "--cons")], "-c"))
         {
             if is_remote_py_file_url(target) || is_non_standard_py_url(target) {
                 push_d04(

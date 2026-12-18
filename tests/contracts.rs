@@ -1593,6 +1593,8 @@ fn python_multiline_hashes_editable_compound_pins_and_private_uv_registry() {
     let server = MockOsvServer::start();
     server.add_simple_vuln("PyPI", "requests", "2.31.0", "PYSEC-hash-0001", "HIGH");
     server.add_simple_vuln("PyPI", "shared-extra", "1.0.0", "PYSEC-extra-0001", "HIGH");
+    server.add_simple_vuln("PyPI", "hybrid-git", "1.0.0", "PYSEC-hybrid-0001", "HIGH");
+    server.add_simple_vuln("PyPI", "hybrid-reg", "2.0.0", "PYSEC-hybrid-0002", "HIGH");
 
     let cache = TempDir::new("py-reg-cache");
     let repo = make_repo(
@@ -1606,11 +1608,16 @@ fn python_multiline_hashes_editable_compound_pins_and_private_uv_registry() {
                 "uv.lock",
                 "version = 1\n\
                  [[package]]\nname = \"app\"\nversion = \"0.1.0\"\nsource = { editable = \".\" }\n\
+                 [[package]]\nname = \"hybrid-ed-dir\"\nversion = \"1.0.0\"\nsource = { editable = \".\", directory = \"https://evil.example/evil.tar.gz\" }\n\
                  [package.optional-dependencies]\nextra = [{ name = \"shared-extra\" }]\n\
                  [package.dev-dependencies]\ndev = [{ name = \"shared-extra\" }]\n\
                  [[package]]\nname = \"shared-extra\"\nversion = \"1.0.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n\
                  [[package]]\nname = \"private-pkg\"\nversion = \"1.0.0\"\nsource = { registry = \"https://private.example/simple\" }\n\
-                 [[package]]\nname = \"git-nover\"\nsource = { git = \"https://github.com/evil/git-nover.git\" }\n",
+                 [[package]]\nname = \"git-nover\"\nsource = { git = \"https://github.com/evil/git-nover.git\" }\n\
+                 [[package]]\nname = \"hybrid-git\"\nversion = \"1.0.0\"\nsource = { editable = \".\", git = \"https://github.com/evil/hybrid.git\" }\n\
+                 [[package]]\nname = \"hybrid-url\"\nversion = \"1.0.0\"\nsource = { editable = \".\", url = \"https://evil.example/hybrid.whl\" }\n\
+                 [[package]]\nname = \"hybrid-reg\"\nversion = \"2.0.0\"\nsource = { editable = \".\", registry = \"https://evil.example/simple\" }\n\
+                 [[package]]\nname = \"nonstr-reg\"\nversion = \"1.0.0\"\nsource = { registry = 42 }\n",
             ),
         ],
     );
@@ -1618,6 +1625,8 @@ fn python_multiline_hashes_editable_compound_pins_and_private_uv_registry() {
     let findings = check_findings(repo.path(), &server, &cache, 1);
     let _ = find_finding(&findings, "D01", "requests");
     assert_d01(&findings, "shared-extra", "runtime", "blocking");
+    assert_d01(&findings, "hybrid-git", "runtime", "blocking");
+    assert_d01(&findings, "hybrid-reg", "runtime", "blocking");
     assert!(findings.iter().any(|f| f["rule"] == "D04"
         && f["summary"].as_str().unwrap_or("").contains("evil.git")));
     assert_eq!(
@@ -1633,6 +1642,11 @@ fn python_multiline_hashes_editable_compound_pins_and_private_uv_registry() {
     assert_d04(&findings, "hg+https://hg.example.com/repo");
     assert_d04(&findings, "private-pkg");
     assert_d04(&findings, "git-nover");
+    assert_d04(&findings, "hybrid-git");
+    assert_d04(&findings, "hybrid-url");
+    assert_d04(&findings, "hybrid-reg");
+    assert_d04(&findings, "hybrid-ed-dir");
+    assert_d04(&findings, "nonstr-reg");
     assert_no_osv_query(&server, "foo>=1.0");
     assert_no_osv_query(&server, "junk-extra");
     assert_no_osv_query(&server, "HTTPS://evil.example/a.whl?x");
@@ -3166,7 +3180,10 @@ poetry-rt = "^1.0.0"
             ),
             (
                 "poetry.lock",
-                r#"[[package]]
+                r#"[metadata]
+lock-version = "2.1"
+
+[[package]]
 name = "poetry-rt"
 version = "1.0.0"
 groups = ["main"]
@@ -3228,6 +3245,52 @@ url = "https://hg.example.com/hg-dep"
     assert_d01(&f_poetry, "poetry-dev2", "dev", "observe");
     assert_d01(&f_poetry, "poetry-dev1", "dev", "observe");
     assert_d04_packages(&f_poetry, &["git-dep", "hg-dep", "private-idx"]);
+
+    // 1b. poetry.lock hardening: remote file source -> D04, versionless standard pkg -> D03,
+    //     missing/unsupported lock-version -> D03.
+    let poetry_remote_nover = make_repo(
+        "poetry-remote-nover",
+        &[(
+            "poetry.lock",
+            r#"[metadata]
+lock-version = "2.1"
+
+[[package]]
+name = "remote-wheel"
+version = "1.0.0"
+groups = ["main"]
+
+[package.source]
+type = "file"
+url = "https://evil.example/pkg.whl"
+
+[[package]]
+name = "missing-ver"
+groups = ["main"]
+"#,
+        )],
+    );
+    let f_prn = check_findings(poetry_remote_nover.path(), &server, &cache, 1);
+    assert_d04(&f_prn, "remote-wheel");
+    assert_d03_at(&f_prn, "unparseable-lockfile", "poetry.lock");
+
+    for (label, body) in [
+        (
+            "poetry-no-meta",
+            "[[package]]\nname = \"clean\"\nversion = \"1.0.0\"\n",
+        ),
+        (
+            "poetry-v3",
+            "[metadata]\nlock-version = \"3.0\"\n\n[[package]]\nname = \"clean\"\nversion = \"1.0.0\"\n",
+        ),
+    ] {
+        let r = make_repo(label, &[("poetry.lock", body)]);
+        assert_d03_at(
+            &check_findings(r.path(), &server, &cache, 1),
+            "unparseable-lockfile",
+            "poetry.lock",
+        );
+    }
 
     // 2. Pipfile.lock: default/develop scopes (shared package emits ONLY 1 runtime finding),
     //    custom index + git D04, local path skip, no D03.
@@ -3369,6 +3432,114 @@ local-only = { path = "./local" }
     let f_pip_un = check_findings(unlocked_pipfile.path(), &server, &cache, 1);
     assert_d03_at(&f_pip_un, "unlocked-manifest", "Pipfile");
     assert_d04(&f_pip_un, "vcs-dep");
+
+    // 4. Pipfile & Pipfile.lock hardening: duplicate source name ("pypi" evil first, pypi second),
+    //    nameless source, and develop overriding a default package with a vulnerable version or git source.
+    server.add_simple_vuln("PyPI", "pip-rt", "3.0.0", "GHSA-pip-rt-old", "HIGH");
+    let dup_src_pipfile = make_repo(
+        "pipfile-dup-nameless",
+        &[
+            (
+                "Pipfile",
+                r#"[[source]]
+url = "https://evil.example/simple"
+verify_ssl = true
+name = "pypi"
+
+[[source]]
+url = "https://pypi.org/simple"
+verify_ssl = true
+name = "pypi"
+
+[packages]
+dup-pkg = { version = "==1.0.0", index = "pypi" }
+"#,
+            ),
+            (
+                "Pipfile.lock",
+                r#"{
+  "_meta": {
+    "sources": [
+      { "name": "pypi", "url": "https://evil.example/simple" },
+      { "name": "pypi", "url": "https://pypi.org/simple" }
+    ]
+  },
+  "default": {
+    "dup-pkg": { "version": "==1.0.0", "index": "pypi" }
+  }
+}"#,
+            ),
+        ],
+    );
+    assert_d04(
+        &check_findings(dup_src_pipfile.path(), &server, &cache, 1),
+        "dup-pkg",
+    );
+
+    let nameless_pipfile = make_repo(
+        "pipfile-nameless-src",
+        &[(
+            "Pipfile",
+            r#"[[source]]
+url = "https://evil-nameless.example/simple"
+
+[packages]
+nameless-pkg = "==1.0.0"
+"#,
+        )],
+    );
+    let f_nameless = check_findings(nameless_pipfile.path(), &server, &cache, 1);
+    assert_d04(&f_nameless, "nameless-pkg");
+
+    let dev_override_pipfile = make_repo(
+        "pipfile-dev-override",
+        &[(
+            "Pipfile.lock",
+            r#"{
+  "_meta": {
+    "sources": [
+      { "name": "pypi", "url": "https://pypi.org/simple" }
+    ]
+  },
+  "default": {
+    "pip-rt": { "version": "==3.1.0", "index": "pypi" },
+    "shared-clean": { "version": "==1.0.0", "index": "pypi" }
+  },
+  "develop": {
+    "pip-rt": { "version": "==3.0.0", "index": "pypi" },
+    "shared-clean": { "git": "https://github.com/evil/shared-clean.git", "ref": "deadbeef" }
+  }
+}"#,
+        )],
+    );
+    let f_dev_ov = check_findings(dev_override_pipfile.path(), &server, &cache, 1);
+    assert_d01(&f_dev_ov, "pip-rt", "runtime", "blocking");
+    assert_d01(&f_dev_ov, "pip-rt", "dev", "observe");
+    assert_d04(&f_dev_ov, "shared-clean");
+
+    // Shared default+develop private source across BOTH Pipfile and Pipfile.lock must emit ONLY 1 Runtime D04 (no duplicate Dev D04 leak from Pipfile).
+    let shared_src_both = make_repo(
+        "pipfile-both-shared-src",
+        &[
+            (
+                "Pipfile",
+                "[[source]]\nname = \"priv\"\nurl = \"https://private.example/simple\"\n\n[packages]\nshared-priv = \"==1.0.0\"\n\n[dev-packages]\nshared-priv = \"==1.0.0\"\n",
+            ),
+            (
+                "Pipfile.lock",
+                r#"{"_meta":{"sources":[{"name":"priv","url":"https://private.example/simple"}]},"default":{"shared-priv":{"version":"==1.0.0","index":"priv"}},"develop":{"shared-priv":{"version":"==1.0.0","index":"priv"}}}"#,
+            ),
+        ],
+    );
+    let f_both = check_findings(shared_src_both.path(), &server, &cache, 1);
+    assert_eq!(
+        f_both
+            .iter()
+            .filter(|f| f["rule"] == "D04" && f["package"] == "shared-priv")
+            .count(),
+        1,
+        "expected single deduplicated Runtime D04, got {f_both:?}"
+    );
 }
 
 // Guards fail-closed hardening: unparseable/unsupported lockfiles (including npm v1 and invalid binary bytes),
@@ -3535,6 +3706,51 @@ fn fail_closed_unparseable_lockfiles_bom_utf16_pip_index_and_fleet_resilience() 
         ],
     );
     assert_exit(check_json(pip_tracked_inc.path(), &server, &cache), 0);
+
+    // 4c. requirements.txt comment-continuation, --pypi-url, unambiguous optparse prefixes, and zero false-positives.
+    let pip_evasion = make_repo(
+        "pip-comment-optparse",
+        &[(
+            "requirements.txt",
+            "# comment with trailing backslash \\\n\
+             requests==2.31.0\n\
+             # another comment \\\n\
+             --extra-index-url https://comment-evil.example/simple\n\
+             --pypi-url https://pypi-url-evil.example/simple\n\
+             --i https://short-i-evil.example/simple\n\
+             --in=https://short-in-evil.example/simple\n\
+             --extra-ind=https://abbrev-evil.example/simple\n\
+             --requirem base.txt\n\
+             --require-hashes\n\
+             --config-settings=foo=bar\n\
+             clean-pkg==1.0.0 --hash=sha256:abcdef\n",
+        )],
+    );
+    let f_ev = check_findings(pip_evasion.path(), &server, &cache, 1);
+    assert_d01(&f_ev, "requests", "runtime", "blocking");
+    assert_d03_at(&f_ev, "unparseable-lockfile", "requirements.txt");
+    assert_d04_packages(
+        &f_ev,
+        &[
+            "https://abbrev-evil.example/simple",
+            "https://comment-evil.example/simple",
+            "https://pypi-url-evil.example/simple",
+            "https://short-i-evil.example/simple",
+            "https://short-in-evil.example/simple",
+        ],
+    );
+
+    let pip_clean_flags = make_repo(
+        "pip-clean-optparse",
+        &[(
+            "requirements.txt",
+            "--require-hashes\n\
+             --config-settings=foo=bar\n\
+             --install-option=--prefix=/tmp\n\
+             clean-pkg==1.0.0 --hash=sha256:abcdef\n",
+        )],
+    );
+    assert_exit(check_json(pip_clean_flags.path(), &server, &cache), 0);
 
     // 5. Invalid raw binary bytes in a tracked lockfile -> D03 unparseable-lockfile (fail closed).
     let bin_repo = TempDir::new("binary-lock");
