@@ -30,6 +30,7 @@ Unlike standalone advisory scanners such as `osv-scanner`, Asept pairs keyless O
 ## Install
 
 - **Python** ([PyPI](https://pypi.org/project/asept)): `uvx asept check .` or `pip install asept`
+- **Node.js** ([npm](https://www.npmjs.com/package/@mertakin/asept)): `npx @mertakin/asept check .` or `npm install -g @mertakin/asept`
 - **Cargo prebuilt** ([cargo-binstall](https://github.com/cargo-bins/cargo-binstall)): `cargo binstall asept`
 - **Cargo from source** (`Rust 1.89+` and `git`): `cargo install asept --locked`
 - **Prebuilt binaries:** Linux (`x86_64`/`aarch64`, `gnu` & static `musl`), macOS (Apple Silicon & Intel), and Windows (`x86_64`) on [GitHub Releases](https://github.com/mertakinstd/asept/releases) (`SHA256SUMS` + build provenance attestations).

@@ -3,18 +3,21 @@
 
 from __future__ import annotations
 
-import argparse
 import base64
 import csv
 import hashlib
 import io
 import pathlib
-import re
-import shutil
-import tarfile
-import tempfile
-import urllib.request
+import sys
 import zipfile
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
+from packaging.release_assets import (
+    REPO_URL,
+    iter_release_binaries,
+    parse_release_args,
+    rewrite_readme,
+)
 
 PLATFORMS: list[tuple[str, str, str, list[str]]] = [
     (
@@ -50,76 +53,6 @@ PLATFORMS: list[tuple[str, str, str, list[str]]] = [
 ]
 
 
-def rewrite_readme(readme_text: str, tag: str) -> str:
-    text = re.sub(
-        r'(src|srcset)="(docs/assets/[^"]+)"',
-        rf'\1="https://raw.githubusercontent.com/mertakinstd/asept/{tag}/\2"',
-        readme_text,
-    )
-    for rel in (
-        "docs/architecture.md",
-        "CONTRIBUTING.md",
-        "CHANGELOG.md",
-        "SECURITY.md",
-        "LICENSE",
-        "NOTICE",
-    ):
-        text = text.replace(f"]({rel}", f"](https://github.com/mertakinstd/asept/blob/{tag}/{rel}")
-        text = text.replace(
-            f'href="{rel}"', f'href="https://github.com/mertakinstd/asept/blob/{tag}/{rel}"'
-        )
-    return text
-
-
-def sha256_file(path: pathlib.Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(65536), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def download_verified_archives(tag: str, dest_dir: pathlib.Path) -> None:
-    if not re.match(r"^v[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$", tag):
-        raise SystemExit(f"Invalid release tag: {tag!r}")
-    base_url = f"https://github.com/mertakinstd/asept/releases/download/{tag}"
-
-    def fetch(name: str) -> pathlib.Path:
-        out = dest_dir / name
-        req = urllib.request.Request(
-            f"{base_url}/{name}", headers={"User-Agent": "asept-wheel-builder"}
-        )
-        with urllib.request.urlopen(req, timeout=60) as resp, open(out, "wb") as f:
-            shutil.copyfileobj(resp, f)
-        return out
-
-    sums_path = fetch("SHA256SUMS")
-    expected: dict[str, str] = {}
-    for line in sums_path.read_text(encoding="utf-8").splitlines():
-        if line.strip():
-            digest, fname = line.split(maxsplit=1)
-            expected[fname.lstrip("*")] = digest
-
-    for target, ext, _, _ in PLATFORMS:
-        fname = f"asept-{tag}-{target}.{ext}"
-        path = fetch(fname)
-        got = sha256_file(path)
-        exp = expected.get(fname)
-        if not exp or got != exp:
-            raise SystemExit(f"SHA-256 mismatch for {fname}: expected {exp}, got {got}")
-
-
-def extract_binary(archive: pathlib.Path, ext: str, member: str) -> bytes:
-    if ext == "tar.gz":
-        with tarfile.open(archive, "r:gz") as tf:
-            extracted = tf.extractfile(member)
-            if extracted is None:
-                raise SystemExit(f"Missing member {member} in {archive}")
-            return extracted.read()
-    with zipfile.ZipFile(archive, "r") as zf:
-        return zf.read(member)
-
-
 def build_wheel(
     version: str,
     tag: str,
@@ -141,13 +74,13 @@ def build_wheel(
         "Name: asept\n"
         f"Version: {version}\n"
         "Summary: Multi-ecosystem dependency and supply-chain control plane\n"
-        "Home-page: https://github.com/mertakinstd/asept\n"
+        f"Home-page: {REPO_URL}\n"
         "Author: Mert Akın\n"
         "License: Apache-2.0\n"
-        "Project-URL: Homepage, https://github.com/mertakinstd/asept\n"
-        "Project-URL: Repository, https://github.com/mertakinstd/asept\n"
-        "Project-URL: Changelog, https://github.com/mertakinstd/asept/blob/main/CHANGELOG.md\n"
-        "Project-URL: Issues, https://github.com/mertakinstd/asept/issues\n"
+        f"Project-URL: Homepage, {REPO_URL}\n"
+        f"Project-URL: Repository, {REPO_URL}\n"
+        f"Project-URL: Changelog, {REPO_URL}/blob/main/CHANGELOG.md\n"
+        f"Project-URL: Issues, {REPO_URL}/issues\n"
         "Keywords: security,supply-chain,osv,dependencies,lockfile,cli\n"
         "Classifier: Development Status :: 4 - Beta\n"
         "Classifier: Environment :: Console\n"
@@ -203,49 +136,23 @@ def build_wheel(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build PEP 427 binary wheels for asept.")
-    parser.add_argument("--version", required=True, help="Package version (e.g. 0.1.0)")
-    parser.add_argument("--dist-dir", type=pathlib.Path, help="Directory with release archives")
-    parser.add_argument("--download", action="store_true", help="Download SHA-256 verified release archives")
-    parser.add_argument("--out-dir", type=pathlib.Path, required=True, help="Output directory for wheels")
-    args = parser.parse_args()
+    ctx = parse_release_args("Build PEP 427 binary wheels for asept.")
+    specs = [(target, ext, bin_name) for target, ext, bin_name, _ in PLATFORMS]
 
-    version = args.version.lstrip("v")
-    tag = f"v{version}"
-    repo_root = pathlib.Path(__file__).resolve().parents[2]
-    readme_text = (repo_root / "README.md").read_text(encoding="utf-8")
-    license_bytes = (repo_root / "LICENSE").read_bytes()
-    notice_bytes = (repo_root / "NOTICE").read_bytes()
-
-    args.out_dir.mkdir(parents=True, exist_ok=True)
-
-    with tempfile.TemporaryDirectory(prefix="asept-wheels-") as td:
-        if args.download:
-            src_dir = pathlib.Path(td)
-            download_verified_archives(tag, src_dir)
-        elif args.dist_dir is not None:
-            src_dir = args.dist_dir
-        else:
-            raise SystemExit("Pass either --dist-dir or --download")
-
-        for target, ext, bin_name, platform_tags in PLATFORMS:
-            archive = src_dir / f"asept-{tag}-{target}.{ext}"
-            if not archive.is_file():
-                raise SystemExit(f"Missing release archive: {archive}")
-            member = f"asept-{tag}-{target}/{bin_name}"
-            bin_bytes = extract_binary(archive, ext, member)
-            whl = build_wheel(
-                version=version,
-                tag=tag,
-                bin_name=bin_name,
-                bin_bytes=bin_bytes,
-                platform_tags=platform_tags,
-                readme_text=readme_text,
-                license_bytes=license_bytes,
-                notice_bytes=notice_bytes,
-                out_dir=args.out_dir,
-            )
-            print(f"Built {whl.name} ({whl.stat().st_size} bytes)")
+    for idx, bin_bytes in iter_release_binaries(ctx, specs, "asept-wheel-builder"):
+        _, _, bin_name, platform_tags = PLATFORMS[idx]
+        whl = build_wheel(
+            version=ctx.version,
+            tag=ctx.tag,
+            bin_name=bin_name,
+            bin_bytes=bin_bytes,
+            platform_tags=platform_tags,
+            readme_text=ctx.readme_text,
+            license_bytes=ctx.license_bytes,
+            notice_bytes=ctx.notice_bytes,
+            out_dir=ctx.out_dir,
+        )
+        print(f"Built {whl.name} ({whl.stat().st_size} bytes)")
 
 
 if __name__ == "__main__":
