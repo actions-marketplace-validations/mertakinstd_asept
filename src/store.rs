@@ -32,13 +32,23 @@ pub fn read_regular_text_if_exists(path: &Path) -> Result<Option<String>, AseptE
 }
 
 pub fn atomic_write(path: &Path, content: &[u8]) -> Result<(), AseptError> {
+    atomic_write_inner(path, content, true)
+}
+
+pub fn atomic_write_cache(path: &Path, content: &[u8]) -> Result<(), AseptError> {
+    atomic_write_inner(path, content, false)
+}
+
+fn atomic_write_inner(path: &Path, content: &[u8], sync: bool) -> Result<(), AseptError> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| AseptError::Io(format!("create dir {}: {e}", parent.display())))?;
     }
     check_regular_file(path)?;
     let (tmp, mut file) = create_unique_tmp(path)?;
-    let write_res = file.write_all(content).and_then(|()| file.sync_all());
+    let write_res = file
+        .write_all(content)
+        .and_then(|()| if sync { file.sync_all() } else { Ok(()) });
     drop(file);
     if let Err(e) = write_res {
         let _ = fs::remove_file(&tmp);

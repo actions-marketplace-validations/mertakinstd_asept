@@ -1,5 +1,5 @@
 use crate::ir::{AseptError, Dependency, Ecosystem, Severity, Warning};
-use crate::store::{atomic_write, resolve_xdg_dir};
+use crate::store::{atomic_write_cache, resolve_xdg_dir};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -7,14 +7,11 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_OSV_URL: &str = "https://api.osv.dev";
 const BATCH_CHUNK_SIZE: usize = 1000;
-const MAX_DETAIL_CONCURRENCY: usize = 8;
 const MAX_RETRY_ATTEMPTS: usize = 3;
 const MAX_QUERYBATCH_PAGES: usize = 100;
 
@@ -173,9 +170,10 @@ pub fn query_dependencies(
         return Ok(OsvResult::default());
     }
 
-    let cache_root = resolve_xdg_dir("ASEPT_CACHE_DIR", "XDG_CACHE_HOME", &[".cache", "asept"])?;
-    let queries_dir = cache_root.join("queries");
-    let vulns_dir = cache_root.join("vulns");
+    let cache_dirs = resolve_xdg_dir("ASEPT_CACHE_DIR", "XDG_CACHE_HOME", &[".cache", "asept"])
+        .ok()
+        .map(|root| (root.join("queries"), root.join("vulns")));
+    let cache_dir_refs = cache_dirs.as_ref().map(|(q, v)| (q.as_path(), v.as_path()));
     let now = now_unix_secs();
     let ttl_secs = cache_ttl_hours.saturating_mul(3600);
 
@@ -184,37 +182,45 @@ pub fn query_dependencies(
     let mut needs_refresh: Vec<QueryKey> = Vec::new();
     let mut out = OsvResult::default();
 
-    for key in keys {
-        if let Some(l1) = read_layer1(&queries_dir, key) {
-            let age = now.saturating_sub(l1.fetched_at_unix);
-            let is_fresh = age < ttl_secs;
-            let all_l2_match = l1.vulns.iter().all(|vref| {
-                get_or_read_l2(&vulns_dir, &vref.id, &mut cached_l2)
-                    .is_some_and(|detail| osv_modified_matches(&detail.modified, &vref.modified))
-            });
-            cached_l1.insert(key.clone(), l1);
-            if !offline && is_fresh && all_l2_match {
-                let details = collect_l2(&cached_l1[key], &cached_l2);
-                out.advisories.insert(key.clone(), details);
-                continue;
+    if let Some((queries_dir, vulns_dir)) = cache_dir_refs {
+        for key in keys {
+            if let Some(l1) = read_layer1(queries_dir, key) {
+                let age = now.saturating_sub(l1.fetched_at_unix);
+                let is_fresh = age < ttl_secs;
+                let all_l2_match = l1.vulns.iter().all(|vref| {
+                    get_or_read_l2(vulns_dir, &vref.id, &mut cached_l2).is_some_and(|detail| {
+                        osv_modified_matches(&detail.modified, &vref.modified)
+                    })
+                });
+                cached_l1.insert(key.clone(), l1);
+                if !offline && is_fresh && all_l2_match {
+                    let details = collect_l2(&cached_l1[key], &cached_l2);
+                    out.advisories.insert(key.clone(), details);
+                    continue;
+                }
+                if offline {
+                    continue;
+                }
             }
-            if offline {
-                continue;
-            }
+            needs_refresh.push(key.clone());
         }
-        needs_refresh.push(key.clone());
-    }
-
-    if offline {
-        return resolve_from_stale_cache(
-            keys,
-            &cached_l1,
-            &vulns_dir,
-            &mut cached_l2,
-            now,
-            ttl_secs,
-            None,
-        );
+        if offline {
+            return resolve_from_stale_cache(
+                keys,
+                &cached_l1,
+                vulns_dir,
+                &mut cached_l2,
+                now,
+                ttl_secs,
+                None,
+            );
+        }
+    } else if offline {
+        return Err(AseptError::OfflineUncached(
+            "offline mode requires a cache directory (set ASEPT_CACHE_DIR, XDG_CACHE_HOME, or HOME/USERPROFILE)".to_string(),
+        ));
+    } else {
+        needs_refresh.extend(keys.iter().cloned());
     }
 
     if needs_refresh.is_empty() {
@@ -223,26 +229,24 @@ pub fn query_dependencies(
 
     let client = OsvClient::from_env();
 
-    match fetch_batch_and_details(
-        &client,
-        &needs_refresh,
-        &queries_dir,
-        &vulns_dir,
-        &mut cached_l2,
-        now,
-    ) {
+    match fetch_batch_and_details(&client, &needs_refresh, cache_dir_refs, &mut cached_l2, now) {
         Ok(fetched) => {
             out.advisories.extend(fetched);
             Ok(out)
         }
         Err(FetchError::Protocol(reason)) => Err(AseptError::Io(reason)),
         Err(FetchError::Transport(reason)) => {
+            let Some((_, vulns_dir)) = cache_dir_refs else {
+                return Err(AseptError::OfflineUncached(format!(
+                    "no cache directory available for OSV fallback (upstream fetch failed: {reason})"
+                )));
+            };
             // Network/HTTP failed after retries: fall back to stale cache for needs_refresh,
             // failing closed with the underlying error context if any package lacks cache.
             let fallback = resolve_from_stale_cache(
                 &needs_refresh,
                 &cached_l1,
-                &vulns_dir,
+                vulns_dir,
                 &mut cached_l2,
                 now,
                 ttl_secs,
@@ -258,8 +262,7 @@ pub fn query_dependencies(
 fn fetch_batch_and_details(
     client: &OsvClient,
     keys: &[QueryKey],
-    queries_dir: &Path,
-    vulns_dir: &Path,
+    cache_dirs: Option<(&Path, &Path)>,
     cached_l2: &mut HashMap<String, AdvisoryDetail>,
     now: u64,
 ) -> Result<HashMap<QueryKey, Vec<AdvisoryDetail>>, FetchError> {
@@ -316,7 +319,8 @@ fn fetch_batch_and_details(
                 let (parsed_vrefs, next_token) = parse_querybatch_result(res)?;
                 let vrefs = accumulated.entry(key.clone()).or_default();
                 for vref in parsed_vrefs {
-                    let l2_hit = get_or_read_l2(vulns_dir, &vref.id, cached_l2)
+                    let l2_hit = cache_dirs
+                        .and_then(|(_, vulns_dir)| get_or_read_l2(vulns_dir, &vref.id, cached_l2))
                         .is_some_and(|d| osv_modified_matches(&d.modified, &vref.modified));
                     if !l2_hit {
                         missing_details.insert(vref.id.clone(), vref.modified.clone());
@@ -331,18 +335,20 @@ fn fetch_batch_and_details(
         pending = next_pending;
     }
 
-    // Fetch and durably write ALL missing/updated Layer 2 advisory details BEFORE persisting Layer 1.
+    // Fetch and write ALL missing/updated Layer 2 advisory details BEFORE persisting Layer 1.
     let missing_ids: Vec<String> = missing_details.keys().cloned().collect();
     let fetched_details = fetch_missing_details(client, &missing_ids)?;
     let mut failed_l2: HashSet<String> = HashSet::new();
     for (id, detail) in fetched_details {
-        if write_layer2(vulns_dir, &detail).is_err() {
+        if let Some((_, vulns_dir)) = cache_dirs
+            && write_layer2(vulns_dir, &detail).is_err()
+        {
             failed_l2.insert(id.clone());
         }
         cached_l2.insert(id, detail);
     }
 
-    // Persist Layer 1 only when every referenced Layer 2 advisory is durably on disk;
+    // Persist Layer 1 only when every referenced Layer 2 advisory is on disk;
     // cache write failures are best-effort so live runs still succeed on read-only cache dirs.
     let mut result = HashMap::new();
     for key in keys {
@@ -352,7 +358,9 @@ fn fetch_batch_and_details(
             fetched_at_unix: now,
             vulns: vrefs,
         };
-        if all_l2_persisted {
+        if let Some((queries_dir, _)) = cache_dirs
+            && all_l2_persisted
+        {
             let _ = write_layer1(queries_dir, key, &entry);
         }
         result.insert(key.clone(), collect_l2(&entry, cached_l2));
@@ -406,64 +414,20 @@ fn fetch_missing_details(
     client: &OsvClient,
     ids: &[String],
 ) -> Result<Vec<(String, AdvisoryDetail)>, FetchError> {
-    if ids.is_empty() {
-        return Ok(Vec::new());
-    }
-    let worker_count = ids.len().min(MAX_DETAIL_CONCURRENCY);
-    let next_idx = AtomicUsize::new(0);
-    let results: Mutex<Vec<Result<(String, AdvisoryDetail), FetchError>>> =
-        Mutex::new(Vec::with_capacity(ids.len()));
-
-    thread::scope(|scope| {
-        for _ in 0..worker_count {
-            scope.spawn(|| {
-                loop {
-                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                    if idx >= ids.len() {
-                        break;
-                    }
-                    let id = &ids[idx];
-                    let url = format!("{}/v1/vulns/{id}", client.base_url);
-                    let item = http_with_retry(client.retry_base_ms, &url, || {
-                        client
-                            .agent
-                            .get(&url)
-                            .header("User-Agent", &client.user_agent)
-                            .call()
-                    })
-                    .and_then(|resp_text| {
-                        let raw: Value = serde_json::from_str(&resp_text)
-                            .map_err(|e| FetchError::Transport(format!("parse vuln {id}: {e}")))?;
-                        Ok((id.clone(), parse_advisory_detail(id, &raw)))
-                    });
-                    let failed = item.is_err();
-                    results.lock().unwrap_or_else(|e| e.into_inner()).push(item);
-                    if failed {
-                        next_idx.store(ids.len(), Ordering::Relaxed);
-                        break;
-                    }
-                }
-            });
-        }
-    });
-
     let mut fetched = Vec::with_capacity(ids.len());
-    let mut first_err: Option<FetchError> = None;
-    for res in results.into_inner().unwrap_or_else(|e| e.into_inner()) {
-        match res {
-            Ok(pair) => fetched.push(pair),
-            Err(err) => match (&first_err, &err) {
-                (None, _) | (Some(FetchError::Transport(_)), FetchError::Protocol(_)) => {
-                    first_err = Some(err);
-                }
-                _ => {}
-            },
-        }
+    for id in ids {
+        let url = format!("{}/v1/vulns/{id}", client.base_url);
+        let resp_text = http_with_retry(client.retry_base_ms, &url, || {
+            client
+                .agent
+                .get(&url)
+                .header("User-Agent", &client.user_agent)
+                .call()
+        })?;
+        let raw: Value = serde_json::from_str(&resp_text)
+            .map_err(|e| FetchError::Transport(format!("parse vuln {id}: {e}")))?;
+        fetched.push((id.clone(), parse_advisory_detail(id, &raw)));
     }
-    if let Some(err) = first_err {
-        return Err(err);
-    }
-    fetched.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(fetched)
 }
 
@@ -902,7 +866,7 @@ fn read_layer1(queries_dir: &Path, key: &QueryKey) -> Option<Layer1Entry> {
 fn write_layer1(queries_dir: &Path, key: &QueryKey, entry: &Layer1Entry) -> Result<(), AseptError> {
     let path = queries_dir.join(key.cache_filename());
     let data = serde_json::to_vec(entry).map_err(|e| AseptError::Io(format!("encode l1: {e}")))?;
-    atomic_write(&path, &data)
+    atomic_write_cache(&path, &data)
 }
 
 fn get_or_read_l2(
@@ -923,7 +887,7 @@ fn get_or_read_l2(
 fn write_layer2(vulns_dir: &Path, detail: &AdvisoryDetail) -> Result<(), AseptError> {
     let path = vulns_dir.join(format!("{}.json", encode_cache_id(&detail.id)));
     let data = serde_json::to_vec(detail).map_err(|e| AseptError::Io(format!("encode l2: {e}")))?;
-    atomic_write(&path, &data)
+    atomic_write_cache(&path, &data)
 }
 
 fn sha256_hex(input: &[u8]) -> String {

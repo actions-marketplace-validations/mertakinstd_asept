@@ -3688,3 +3688,110 @@ expires = "2027-12-31"
         "missing --all in --help:\n{help}"
     );
 }
+
+#[test]
+fn edge_homeless_live_cache_oversized_surface_and_git_safety() {
+    let e = Env::new("edge-hardening");
+    e.crates(&[
+        ("serde", "1.0.100", "RUSTSEC-2026-0101", "HIGH"),
+        ("serde", "1.0.100", "RUSTSEC-2026-0102", "CRITICAL"),
+        ("serde", "1.0.100", "RUSTSEC-2026-0103", "MEDIUM"),
+    ]);
+
+    let repo = make_repo(
+        "edge-repo",
+        &[
+            ("Cargo.toml", DEMO_CARGO_TOML),
+            ("Cargo.lock", &cargo_lock(&[("serde", "1.0.100")])),
+        ],
+    );
+
+    // 1. HOME-less live mode succeeds against mock OSV (exit 1 with D01), while --offline fails closed (exit 2).
+    let homeless_env = [
+        ("HOME", None),
+        ("XDG_CACHE_HOME", None),
+        ("ASEPT_CACHE_DIR", None),
+        ("USERPROFILE", None),
+    ];
+    let out_homeless = e.run_opt(&["check", repo.s(), "--json"], &homeless_env, 1);
+    let findings_homeless = first_repo_findings(&out_homeless);
+    assert_eq!(findings_homeless.len(), 3, "expected 3 D01 findings");
+    assert!(
+        findings_homeless
+            .iter()
+            .all(|f| f["rule"] == "D01" && f["package"] == "serde"),
+        "unexpected homeless findings: {findings_homeless:?}"
+    );
+    let out_homeless_offline = e.run_opt(
+        &["check", repo.s(), "--offline", "--json"],
+        &homeless_env,
+        2,
+    );
+    assert!(
+        !String::from_utf8_lossy(&out_homeless_offline.stderr)
+            .trim()
+            .is_empty(),
+        "expected error diagnostic on stderr for HOME-less --offline"
+    );
+
+    // 2. Multi-advisory live check persists L1+L2 cache so follow-up --offline serves all 3 with 0 HTTP calls.
+    e.osv.clear_requests();
+    let live_findings = e.check(repo.path(), 1);
+    assert_eq!(live_findings.len(), 3, "expected 3 live D01 findings");
+    assert!(
+        e.osv.requests().len() >= 4,
+        "expected 1 querybatch + 3 vuln detail requests, got: {:?}",
+        e.osv.requests()
+    );
+
+    e.osv.clear_requests();
+    let offline_out = e.run(&["check", repo.s(), "--offline", "--json"], 1);
+    let offline_findings = first_repo_findings(&offline_out);
+    assert_eq!(offline_findings.len(), 3, "expected 3 cached D01 findings");
+    assert!(
+        e.osv.requests().is_empty(),
+        "expected 0 HTTP calls on warm --offline replay, got: {:?}",
+        e.osv.requests()
+    );
+
+    // 3. Tracked Cargo.lock exceeding 64 MiB (sparse file) fails closed with D03 [unparseable-lockfile].
+    let oversized_repo = make_repo(
+        "edge-oversized",
+        &[
+            ("Cargo.toml", DEMO_CARGO_TOML),
+            ("Cargo.lock", &cargo_lock(&[("serde", "1.0.100")])),
+        ],
+    );
+    let oversized_lock = fs::OpenOptions::new()
+        .write(true)
+        .open(oversized_repo.path().join("Cargo.lock"))
+        .expect("open Cargo.lock");
+    oversized_lock
+        .set_len(64 * 1024 * 1024 + 1)
+        .expect("extend sparse Cargo.lock past 64 MiB");
+    drop(oversized_lock);
+    let oversized_findings = e.check(oversized_repo.path(), 1);
+    assert_d03_at(&oversized_findings, "unparseable-lockfile", "Cargo.lock");
+
+    // 4. Repo with broken core.fsmonitor checks cleanly without invoking fsmonitor.
+    let fsmon_repo = make_repo(
+        "edge-fsmonitor",
+        &[
+            ("Cargo.toml", DEMO_CARGO_TOML),
+            ("Cargo.lock", &cargo_lock(&[("clean-crate", "1.0.0")])),
+        ],
+    );
+    git(
+        fsmon_repo.path(),
+        &[
+            "config",
+            "core.fsmonitor",
+            "/nonexistent/asept-must-not-run-hook",
+        ],
+    );
+    let fsmon_findings = e.check(fsmon_repo.path(), 0);
+    assert!(
+        fsmon_findings.is_empty(),
+        "expected clean check despite broken core.fsmonitor, got: {fsmon_findings:?}"
+    );
+}

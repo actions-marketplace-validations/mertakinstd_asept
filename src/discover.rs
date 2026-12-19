@@ -4,9 +4,9 @@ use crate::store::read_regular_text_if_exists;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 #[derive(Debug, Default)]
 pub struct SurfaceFiles {
@@ -18,6 +18,7 @@ pub struct SurfaceFiles {
 
 const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv"];
 const FLEET_IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv", ".worktrees"];
+const MAX_SURFACE_FILE_BYTES: usize = 64 * 1024 * 1024;
 
 const LOCK_TO_MANIFESTS: &[(&[&str], &[&str], bool)] = &[
     (&["Cargo.lock"], &["Cargo.toml"], true),
@@ -129,6 +130,10 @@ fn load_ignore_set(root: &Path) -> Result<GlobSet, AseptError> {
 
 fn run_git(dir: &Path, args: &[&str]) -> Result<Vec<u8>, AseptError> {
     let out = Command::new("git")
+        .stdin(Stdio::null())
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .arg("-c")
+        .arg("core.fsmonitor=false")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -267,6 +272,12 @@ fn inspect_working_tree_surface(
                             .to_string(),
                     ));
                 }
+                if meta.len() > MAX_SURFACE_FILE_BYTES as u64 {
+                    return Ok(WorkingTreeFile::Unreadable(
+                        "Unreadable surface file (exceeds maximum supported size of 64 MiB)"
+                            .to_string(),
+                    ));
+                }
                 return Ok(WorkingTreeFile::Regular(cursor));
             }
             Ok(meta) => {
@@ -320,7 +331,10 @@ fn decode_utf16(rest: &[u8], le: bool) -> Result<String, &'static str> {
     })
 }
 
-fn decode_surface_bytes(bytes: &[u8]) -> Result<String, &'static str> {
+fn decode_surface_bytes(bytes: Vec<u8>) -> Result<String, &'static str> {
+    if bytes.len() > MAX_SURFACE_FILE_BYTES {
+        return Err("exceeds maximum supported size of 64 MiB");
+    }
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return std::str::from_utf8(rest)
             .map(str::to_owned)
@@ -332,7 +346,15 @@ fn decode_surface_bytes(bytes: &[u8]) -> Result<String, &'static str> {
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         return decode_utf16(rest, false);
     }
-    String::from_utf8(bytes.to_vec()).map_err(|_| "invalid UTF-8")
+    String::from_utf8(bytes).map_err(|_| "invalid UTF-8")
+}
+
+fn read_bounded_surface_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(MAX_SURFACE_FILE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
 }
 
 fn git_show_staged_bytes(repo_root: &Path, rel_path: &str) -> Result<Vec<u8>, AseptError> {
@@ -409,7 +431,7 @@ fn load_staged_companion_manifests(
             .collect();
         for manifest_rel in candidates {
             if let Ok(raw) = git_show_staged_bytes(repo_root, &manifest_rel)
-                && let Ok(content) = decode_surface_bytes(&raw)
+                && let Ok(content) = decode_surface_bytes(raw)
             {
                 scope_only_paths.insert(manifest_rel.clone());
                 files.insert(manifest_rel, content);
@@ -434,7 +456,7 @@ fn load_staged_companion_manifests(
             .collect();
         for manifest_rel in candidates {
             if let Ok(raw) = git_show_staged_bytes(repo_root, &manifest_rel)
-                && let Ok(content) = decode_surface_bytes(&raw)
+                && let Ok(content) = decode_surface_bytes(raw)
             {
                 scope_only_paths.insert(manifest_rel.clone());
                 files.insert(manifest_rel, content);
@@ -461,7 +483,7 @@ fn load_staged_surface_file(
         return Ok(());
     }
     let raw = git_show_staged_bytes(repo_root, &rel)?;
-    match decode_surface_bytes(&raw) {
+    match decode_surface_bytes(raw) {
         Ok(content) => {
             files.insert(rel, content);
         }
@@ -593,10 +615,10 @@ pub fn discover_repo_surface(repo_root: &Path, staged: bool) -> Result<SurfaceFi
                 tracked_paths.insert(rel.clone());
                 unreadable_paths.insert(rel, reason);
             }
-            WorkingTreeFile::Regular(full) => match fs::read(&full) {
+            WorkingTreeFile::Regular(full) => match read_bounded_surface_file(&full) {
                 Ok(bytes) => {
                     tracked_paths.insert(rel.clone());
-                    match decode_surface_bytes(&bytes) {
+                    match decode_surface_bytes(bytes) {
                         Ok(content) => {
                             files.insert(rel, content);
                         }
