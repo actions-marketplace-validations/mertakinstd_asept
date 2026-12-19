@@ -7,9 +7,9 @@ branding:
 
 inputs:
   version:
-    description: "Asept release tag to install (for example v0.1.0)"
+    description: "Asept release tag to install (for example v0.1.1)"
     required: false
-    default: "v0.1.0"
+    default: "v0.1.1"
   args:
     description: "Arguments passed to asept"
     required: false
@@ -40,7 +40,7 @@ runs:
         set -euo pipefail
 
         if [[ ! "$ASEPT_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]; then
-          echo "::error::Invalid asept version '${ASEPT_VERSION}' (expected tag like v0.1.0)" >&2
+          echo "::error::Invalid asept version '${ASEPT_VERSION}' (expected tag like v0.1.1)" >&2
           exit 1
         fi
 

@@ -1287,11 +1287,12 @@ fn osv_two_layer_cache_ttl_modified_offline_stale_and_retry() {
         "expected 2 failed 503s + 1 batch + 1 detail, got {}",
         reqs1.len()
     );
+    let expected_ua = format!(
+        "asept/{} (+https://github.com/mertakinstd/asept)",
+        env!("CARGO_PKG_VERSION")
+    );
     for r in &reqs1 {
-        assert_eq!(
-            r.user_agent.as_deref(),
-            Some("asept/0.1.0 (+https://github.com/mertakinstd/asept)")
-        );
+        assert_eq!(r.user_agent.as_deref(), Some(expected_ua.as_str()));
     }
 
     // Warm cache hit -> 0 HTTP requests.

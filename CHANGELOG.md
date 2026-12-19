@@ -7,6 +7,24 @@ and Asept adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-19
+
+### Added
+
+- **Distribution & CI integrations:** Prebuilt PyPI binary wheels (`uvx asept` / `pip install asept`), scoped npm packages (`npx @mertakin/asept` + 5 platform binary packages with npm provenance), `.pre-commit-hooks.yaml` (`asept-staged` and `asept-staged-system`), and a SHA-256 verified composite GitHub Action (`action.yml`) with OIDC Trusted Publishing across `crates.io`, PyPI, and npm.
+- **GitHub Actions composite manifests:** Full YAML 1.2 parsing (`saphyr-parser`) for both `.github/workflows/*.{yml,yaml}` and `action.{yml,yaml}` (`runs.steps[*].uses` and Docker `runs.image`).
+- **Documentation:** Product-first `README.md` with a real-output CLI demo GIF, ecosystem comparison table, and visible CI/pre-commit snippets.
+
+### Fixed & Hardened
+
+- **Core & discovery:** Hardened atomic writes, ratchet and global/repo config symlink rejection, non-UTF-8 path discovery, staged lockfile deletion detection (`D`/`git mv`), and staged companion manifest loading for `package-lock.json` and `requirements*.txt`.
+- **OSV client:** Fail closed on malformed `querybatch` response fields.
+- **Rust (`Cargo`):** Scope-keyed `D04` findings, resolved `[workspace.dependencies]` package aliases, and strict `Cargo.lock` version validation.
+- **JavaScript / TypeScript (`npm`, `pnpm`, `yarn`, `bun`):** Propagated runtime scope over tampered `dev`/`devOptional` flags in `package-lock.json` and `pnpm-lock.yaml`, inspected `package.json` `peerDependencies` for `D04` and runtime scope, enforced canonical npm/Yarn registry tarball URLs and Yarn Berry `specifiers` vs. `resolution` matching (`npm:` and `patch:`), caught hybrid local+remote `pnpm` resolution entries, and rejected missing or non-semver lockfile versions.
+- **Python (`uv`, `poetry`, `Pipfile`, `requirements*.txt`):** Hardened `uv.lock` local/hybrid source checks, `poetry.lock` `D03`/`D04` and `lock-version` validation, `Pipfile.lock` duplicate/nameless source and `develop` override checks, pip trailing/comment/abbreviated option flags, and cycle-safe directed `-r` runtime scope promotion (with fail-closed handling on unreadable `-r` targets).
+- **Go (`go.mod`, `go.sum`):** Scanned remote `replace` targets for `D01`/`D04`, excluded locally replaced modules from OSV queries and `D03` unlock checks with exact-version-before-versionless precedence, and rejected escaped or malformed `go.mod` quotes.
+- **GitHub Actions:** Rejected YAML aliases and non-mapping YAML roots fail-closed with `D03 [unparseable-lockfile]`.
+
 ## [0.1.0] - 2026-12-17
 
 ### Added
