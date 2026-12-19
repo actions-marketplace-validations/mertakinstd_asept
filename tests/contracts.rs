@@ -869,6 +869,120 @@ fn python_surface_uv_lock_requirements_pyproject_and_zero_network_unpinned() {
     assert_no_osv_query(&e.osv, "my-app");
     assert_d01(&f1, "requests", "runtime", "blocking");
     assert_d01(&f1, "pytest", "dev", "observe");
+
+    // 3. Direct + transitive cyclic -r (--requirem, ./) promotes dev D01/D03/D04 to runtime.
+    let f2 = e.check_files(
+        &[
+            ("requirements.txt", "--requirem=./requirements-dev-a.txt\n"),
+            ("requirements-dev-a.txt", "-r requirements-dev-b.txt\n"),
+            (
+                "requirements-dev-b.txt",
+                "-r ./requirements-dev-a.txt\npytest==8.0.0\nflask>=3.0\ngit+https://example.com/dev.git\n",
+            ),
+        ],
+        1,
+    );
+    assert_d01(&f2, "pytest", "runtime", "blocking");
+    assert_eq!(find_finding(&f2, "D03", "flask")["scope"], "runtime");
+    assert!(f2.iter().any(|x| x["rule"] == "D04"
+        && x["manifest_path"] == "requirements-dev-b.txt"
+        && x["scope"] == "runtime"));
+
+    // 4. Negative: reverse -r (dev -> runtime) and -c constraints do NOT promote dev to runtime.
+    let f3 = e.check_files(
+        &[
+            ("requirements.txt", "requests==2.31.0\n"),
+            (
+                "requirements-dev.txt",
+                "-r requirements.txt\npytest==8.0.0\n",
+            ),
+        ],
+        1,
+    );
+    assert_d01(&f3, "requests", "runtime", "blocking");
+    assert_d01(&f3, "pytest", "dev", "observe");
+
+    let f4 = e.check_files(
+        &[
+            (
+                "requirements.txt",
+                "-c requirements-dev.txt\nrequests==2.31.0\n",
+            ),
+            ("requirements-dev.txt", "pytest==8.0.0\n"),
+        ],
+        1,
+    );
+    assert_d01(&f4, "requests", "runtime", "blocking");
+    assert_d01(&f4, "pytest", "dev", "observe");
+
+    // 5. --staged: staging requirements-dev.txt promotes via unstaged requirements.txt without leak,
+    //    and staging requirements.txt adding -r catches newly promoted findings without leaking unrelated files.
+    let staged_a = make_repo(
+        "py-staged-a",
+        &[
+            (
+                "requirements.txt",
+                "-r requirements-dev.txt\nrequests==2.31.0\n",
+            ),
+            ("requirements-dev.txt", "pytest==8.0.0\n"),
+        ],
+    );
+    write_repo_file(
+        staged_a.path(),
+        "requirements-dev.txt",
+        "# updated\npytest==8.0.0\n",
+    );
+    git(staged_a.path(), &["add", "requirements-dev.txt"]);
+    let fs1 = e.staged(staged_a.path(), false, 1);
+    assert_d01(&fs1, "pytest", "runtime", "blocking");
+    assert!(
+        !fs1.iter().any(|x| x["manifest_path"] == "requirements.txt"),
+        "unstaged requirements.txt must not leak findings: {fs1:?}"
+    );
+
+    let staged_b = make_repo(
+        "py-staged-b",
+        &[
+            ("requirements.txt", "requests==2.31.0\n"),
+            ("requirements-dev.txt", "pytest==8.0.0\n"),
+            ("requirements-extra-dev.txt", "flask>=3.0\n"),
+        ],
+    );
+    write_repo_file(
+        staged_b.path(),
+        "requirements.txt",
+        "-r requirements-dev.txt\nrequests==2.31.0\n",
+    );
+    git(staged_b.path(), &["add", "requirements.txt"]);
+    let fs2 = e.staged(staged_b.path(), false, 1);
+    assert_d01(&fs2, "requests", "runtime", "blocking");
+    assert_d01(&fs2, "pytest", "runtime", "blocking");
+    assert!(
+        !fs2.iter()
+            .any(|x| x["manifest_path"] == "requirements-extra-dev.txt"),
+        "unrelated unstaged requirements-extra-dev.txt must not leak: {fs2:?}"
+    );
+
+    // 6. --staged fail-closed: committed invalid-UTF-8/odd-UTF-16 requirements-dev.txt included via -r -> D03.
+    let staged_bad = make_repo("py-staged-bad", &[("requirements.txt", "")]);
+    fs::write(
+        staged_bad.path().join("requirements-dev.txt"),
+        [0xffu8, 0xfe, 0x00],
+    )
+    .unwrap();
+    git(staged_bad.path(), &["add", "requirements-dev.txt"]);
+    git(staged_bad.path(), &["commit", "-m", "add bad req"]);
+    write_repo_file(
+        staged_bad.path(),
+        "requirements.txt",
+        "-r requirements-dev.txt\n",
+    );
+    git(staged_bad.path(), &["add", "requirements.txt"]);
+    e.staged_d03(
+        staged_bad.path(),
+        "unparseable-lockfile",
+        "requirements.txt",
+    );
 }
 
 // Guards Go parsing: single-line, block, and parenthesized single-line require/replace (incl. indirect), D03 missing go.sum, and D04 non-local URL replace.

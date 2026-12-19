@@ -77,6 +77,7 @@ struct PoetrySource {
 pub fn parse(
     files: &BTreeMap<String, String>,
     tracked_paths: &HashSet<String>,
+    scope_only_paths: &HashSet<String>,
     out: &mut ParsedSurface,
 ) {
     let mut d04_seen: HashSet<(String, Scope)> = HashSet::new();
@@ -91,6 +92,26 @@ pub fn parse(
         }
     }
 
+    let r_edges: HashMap<&str, Vec<String>> = files
+        .iter()
+        .filter(|(path, _)| is_requirements_path(path))
+        .map(|(path, content)| (path.as_str(), extract_pip_r_includes(path, content)))
+        .collect();
+    let runtime_reqs = collect_reachable_requirements(
+        files
+            .keys()
+            .filter(|p| is_runtime_requirements_seed(p))
+            .cloned(),
+        &r_edges,
+    );
+    let staged_included = collect_reachable_requirements(
+        files
+            .keys()
+            .filter(|p| is_requirements_path(p) && !scope_only_paths.contains(p.as_str()))
+            .cloned(),
+        &r_edges,
+    );
+
     // Pass 2: manifests and requirements files.
     for (path, content) in files {
         let Some(fname) = Path::new(path).file_name().and_then(|s| s.to_str()) else {
@@ -100,10 +121,60 @@ pub fn parse(
             parse_pyproject(path, content, files, tracked_paths, out);
         } else if fname == "Pipfile" {
             parse_pipfile(path, content, files, tracked_paths, &mut d04_seen, out);
-        } else if fname.starts_with("requirements") && fname.ends_with(".txt") {
-            parse_requirements(path, fname, content, files, tracked_paths, out);
+        } else if is_requirements_path(path) {
+            if scope_only_paths.contains(path.as_str()) && !staged_included.contains(path.as_str())
+            {
+                continue;
+            }
+            let scope = if runtime_reqs.contains(path.as_str()) {
+                Scope::Runtime
+            } else {
+                Scope::Dev
+            };
+            parse_requirements(path, scope, content, files, out);
         }
     }
+}
+
+fn is_requirements_path(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|f| f.starts_with("requirements") && f.ends_with(".txt"))
+}
+
+fn is_runtime_requirements_seed(path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|f| {
+            f.starts_with("requirements")
+                && f.ends_with(".txt")
+                && !f.to_ascii_lowercase().contains("dev")
+        })
+}
+
+fn collect_reachable_requirements(
+    seeds: impl IntoIterator<Item = String>,
+    r_edges: &HashMap<&str, Vec<String>>,
+) -> HashSet<String> {
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    for seed in seeds {
+        if visited.insert(seed.clone()) {
+            queue.push_back(seed);
+        }
+    }
+    while let Some(curr) = queue.pop_front() {
+        if let Some(targets) = r_edges.get(curr.as_str()) {
+            for target in targets {
+                if visited.insert(target.clone()) {
+                    queue.push_back(target.clone());
+                }
+            }
+        }
+    }
+    visited
 }
 
 const UV_LOCAL_KEYS: &[&str] = &["editable", "virtual", "directory"];
@@ -812,20 +883,60 @@ fn join_logical_lines(content: &str) -> Vec<String> {
     logical
 }
 
+const PIP_INDEX_FLAGS: &[(&str, &str)] = &[
+    ("--extra-index-url", "--ex"),
+    ("--index-url", "--i"),
+    ("--pypi-url", "--py"),
+];
+const PIP_FIND_LINKS_FLAGS: &[(&str, &str)] = &[("--find-links", "--f")];
+const PIP_EDITABLE_FLAGS: &[(&str, &str)] = &[("--editable", "--ed")];
+const PIP_REQ_FLAGS: &[(&str, &str)] = &[("--requirement", "--requirem")];
+const PIP_CONSTRAINT_FLAGS: &[(&str, &str)] = &[("--constraint", "--cons")];
+
+fn extract_pip_r_includes(path: &str, content: &str) -> Vec<String> {
+    let mut includes = Vec::new();
+    for logical_line in join_logical_lines(content) {
+        let line = logical_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let opts_line = if line.starts_with('-') {
+            Some(line)
+        } else {
+            split_requirement_and_trailing_opts(line).1
+        };
+        let Some(opts) = opts_line else {
+            continue;
+        };
+        let tokens = tokenize_pip_options(opts);
+        let mut i = 0usize;
+        while i < tokens.len() {
+            if take_flag_value(&tokens, &mut i, PIP_INDEX_FLAGS, "-i").is_some()
+                || take_flag_value(&tokens, &mut i, PIP_FIND_LINKS_FLAGS, "-f").is_some()
+                || take_flag_value(&tokens, &mut i, PIP_EDITABLE_FLAGS, "-e").is_some()
+                || take_flag_value(&tokens, &mut i, PIP_CONSTRAINT_FLAGS, "-c").is_some()
+            {
+                // Skip non-`-r` option values so they are never misread as `-r`.
+            } else if let Some(target) = take_flag_value(&tokens, &mut i, PIP_REQ_FLAGS, "-r")
+                && !is_remote_py_file_url(target)
+                && !is_non_standard_py_url(target)
+                && let Some(resolved) = resolve_relative_repo_path(path, target)
+            {
+                includes.push(resolved);
+            }
+            i += 1;
+        }
+    }
+    includes
+}
+
 fn parse_requirements(
     path: &str,
-    fname: &str,
+    scope: Scope,
     content: &str,
     files: &BTreeMap<String, String>,
-    tracked_paths: &HashSet<String>,
     out: &mut ParsedSurface,
 ) {
-    let scope = if fname.to_ascii_lowercase().contains("dev") {
-        Scope::Dev
-    } else {
-        Scope::Runtime
-    };
-
     for logical_line in join_logical_lines(content) {
         let line = logical_line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -834,13 +945,13 @@ fn parse_requirements(
 
         // Handle pip source/index/editable/include option lines (including multi-flag and attached short flags).
         if line.starts_with('-') {
-            inspect_pip_option_line(path, line, scope, files, tracked_paths, out);
+            inspect_pip_option_line(path, line, scope, files, out);
             continue;
         }
 
         let (without_opts, trailing_opts) = split_requirement_and_trailing_opts(line);
         if let Some(opts) = trailing_opts {
-            inspect_pip_option_line(path, opts, scope, files, tracked_paths, out);
+            inspect_pip_option_line(path, opts, scope, files, out);
         }
         let spec = without_opts.split(';').next().unwrap_or("").trim();
         if spec.is_empty() {
@@ -992,22 +1103,12 @@ fn inspect_pip_option_line(
     line: &str,
     scope: Scope,
     files: &BTreeMap<String, String>,
-    tracked_paths: &HashSet<String>,
     out: &mut ParsedSurface,
 ) {
     let tokens = tokenize_pip_options(line);
     let mut i = 0usize;
     while i < tokens.len() {
-        if let Some(url) = take_flag_value(
-            &tokens,
-            &mut i,
-            &[
-                ("--extra-index-url", "--ex"),
-                ("--index-url", "--i"),
-                ("--pypi-url", "--py"),
-            ],
-            "-i",
-        ) {
+        if let Some(url) = take_flag_value(&tokens, &mut i, PIP_INDEX_FLAGS, "-i") {
             if !is_canonical_pypi_url(url) {
                 push_d04(
                     out,
@@ -1018,9 +1119,7 @@ fn inspect_pip_option_line(
                     format!("Non-standard Python index URL in {path}: {url}"),
                 );
             }
-        } else if let Some(target) =
-            take_flag_value(&tokens, &mut i, &[("--find-links", "--f")], "-f")
-        {
+        } else if let Some(target) = take_flag_value(&tokens, &mut i, PIP_FIND_LINKS_FLAGS, "-f") {
             if is_remote_py_file_url(target) {
                 push_d04(
                     out,
@@ -1031,9 +1130,7 @@ fn inspect_pip_option_line(
                     format!("Non-standard Python find-links URL in {path}: {target}"),
                 );
             }
-        } else if let Some(target) =
-            take_flag_value(&tokens, &mut i, &[("--editable", "--ed")], "-e")
-        {
+        } else if let Some(target) = take_flag_value(&tokens, &mut i, PIP_EDITABLE_FLAGS, "-e") {
             if is_non_standard_py_url(target) {
                 push_d04(
                     out,
@@ -1044,9 +1141,8 @@ fn inspect_pip_option_line(
                     format!("Non-standard editable Python requirement in {path}: {line}"),
                 );
             }
-        } else if let Some(target) =
-            take_flag_value(&tokens, &mut i, &[("--requirement", "--requirem")], "-r")
-                .or_else(|| take_flag_value(&tokens, &mut i, &[("--constraint", "--cons")], "-c"))
+        } else if let Some(target) = take_flag_value(&tokens, &mut i, PIP_REQ_FLAGS, "-r")
+            .or_else(|| take_flag_value(&tokens, &mut i, PIP_CONSTRAINT_FLAGS, "-c"))
         {
             if is_remote_py_file_url(target) || is_non_standard_py_url(target) {
                 push_d04(
@@ -1059,11 +1155,7 @@ fn inspect_pip_option_line(
                 );
             } else {
                 let covered = resolve_relative_repo_path(path, target).is_some_and(|resolved| {
-                    Path::new(&resolved)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(|f| f.starts_with("requirements") && f.ends_with(".txt"))
-                        && (files.contains_key(&resolved) || tracked_paths.contains(&resolved))
+                    is_requirements_path(&resolved) && files.contains_key(&resolved)
                 });
                 if !covered {
                     push_unparseable_d03(

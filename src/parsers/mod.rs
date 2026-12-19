@@ -25,7 +25,7 @@ pub fn parse_surface(
     }
     rust::parse(files, tracked_paths, scope_only_paths, &mut out);
     js::parse(files, tracked_paths, scope_only_paths, &mut out);
-    python::parse(files, tracked_paths, &mut out);
+    python::parse(files, tracked_paths, scope_only_paths, &mut out);
     go::parse(files, tracked_paths, scope_only_paths, &mut out);
     actions::parse(files, &mut out);
     out

@@ -416,6 +416,31 @@ fn load_staged_companion_manifests(
             }
         }
     }
+    if files
+        .keys()
+        .any(|p| file_name(p).is_some_and(|n| n.starts_with("requirements") && n.ends_with(".txt")))
+    {
+        let candidates: Vec<String> = tracked_paths
+            .iter()
+            .filter(|p| {
+                !files.contains_key(*p)
+                    && !staged_non_regular.contains(*p)
+                    && !has_ignored_component(p)
+                    && !ignore.is_match(p)
+                    && file_name(p)
+                        .is_some_and(|n| n.starts_with("requirements") && n.ends_with(".txt"))
+            })
+            .cloned()
+            .collect();
+        for manifest_rel in candidates {
+            if let Ok(raw) = git_show_staged_bytes(repo_root, &manifest_rel)
+                && let Ok(content) = decode_surface_bytes(&raw)
+            {
+                scope_only_paths.insert(manifest_rel.clone());
+                files.insert(manifest_rel, content);
+            }
+        }
+    }
 }
 
 fn load_staged_surface_file(
