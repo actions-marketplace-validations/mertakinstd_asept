@@ -3281,3 +3281,410 @@ fn parsers_fail_closed_on_malformed_yarn_pnpm_and_go() {
         ("go.sum", "github.com/pkg/errors v0.9.1 h1:FEBLx1zS214owpjy7qsBeixbURkuhQAwrK5UwLGTwt4=\n"),
     ]);
 }
+
+#[test]
+fn human_output_grouping_fix_cap_all_and_compact_json() {
+    let e = Env::new("llm-output");
+
+    let add_osv = |pkg: &str,
+                   ver: &str,
+                   id: &str,
+                   sev: &str,
+                   summary: &str,
+                   fixed: Option<&str>| {
+        let mut detail = json!({
+            "id": id,
+            "modified": DEFAULT_MODIFIED,
+            "summary": summary,
+            "database_specific": {"severity": sev}
+        });
+        if let Some(fix_ver) = fixed {
+            detail["affected"] = json!([{
+                "ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": fix_ver}]}]
+            }]);
+        }
+        e.osv
+            .add_pkg_vuln("crates.io", pkg, ver, id, DEFAULT_MODIFIED, detail);
+    };
+
+    // 1. Multi-advisory blocking D01: natural version max (2.10.0 > 2.9.1 & 2.10.0-rc.1),
+    //    >3 advisories overflow (+1), max severity (critical), and 1 unfixed.
+    add_osv(
+        "multi-fix",
+        "1.0.0",
+        "RUSTSEC-2026-0001",
+        "MODERATE",
+        "first advisory",
+        Some("2.9.1"),
+    );
+    add_osv(
+        "multi-fix",
+        "1.0.0",
+        "RUSTSEC-2026-0002",
+        "CRITICAL",
+        "second advisory",
+        Some("2.10.0"),
+    );
+    add_osv(
+        "multi-fix",
+        "1.0.0",
+        "RUSTSEC-2026-0003",
+        "HIGH",
+        "third advisory",
+        Some("2.10.0-rc.1"),
+    );
+    add_osv(
+        "multi-fix",
+        "1.0.0",
+        "RUSTSEC-2026-0004",
+        "MODERATE",
+        "fourth advisory unfixed",
+        None,
+    );
+
+    // 2. Multi-advisory blocking D01 with no fixes (including whitespace-only fix treated as unfixed).
+    add_osv(
+        "no-fix-grp",
+        "0.5.0",
+        "RUSTSEC-2026-0010",
+        "MODERATE",
+        "unfixed one",
+        Some("   \t  "),
+    );
+    add_osv(
+        "no-fix-grp",
+        "0.5.0",
+        "RUSTSEC-2026-0011",
+        "HIGH",
+        "unfixed two",
+        None,
+    );
+
+    // 2b. Multi-advisory blocking D01 with non-ASCII suffix (1.0.0-日本語) and `post*` word
+    //     boundary (1.0.0-postgres < 1.0.0).
+    add_osv(
+        "utf8-fix",
+        "0.9.0",
+        "RUSTSEC-2026-0012",
+        "HIGH",
+        "non-ascii suffix",
+        Some("1.0.0-日本語"),
+    );
+    add_osv(
+        "utf8-fix",
+        "0.9.0",
+        "RUSTSEC-2026-0013",
+        "MODERATE",
+        "postgres suffix",
+        Some("1.0.0-postgres"),
+    );
+    add_osv(
+        "utf8-fix",
+        "0.9.0",
+        "RUSTSEC-2026-0014",
+        "MODERATE",
+        "final release",
+        Some("1.0.0"),
+    );
+
+    // 3. Single-advisory D01 with tabs, extra spaces, UTF-8 >120-char summary, and fix version.
+    let long_summary = "Line one with UTF-8 café — 日本語\tand   multiple   spaces explaining a very detailed vulnerability that exceeds one hundred and twenty characters cleanly at a word boundary in human output";
+    add_osv(
+        "single-cap",
+        "1.2.3",
+        "RUSTSEC-2026-0020",
+        "HIGH",
+        long_summary,
+        Some("1.2.4"),
+    );
+
+    // 4. Two distinct expired waivers on the same package (must NOT be grouped),
+    //    with newline-bearing fixed_version normalized to a single line.
+    add_osv(
+        "exp-pkg",
+        "0.1.0",
+        "RUSTSEC-2026-0030",
+        "HIGH",
+        "expired one",
+        Some("0.2.0\n[blocking] FAKE"),
+    );
+    add_osv(
+        "exp-pkg",
+        "0.1.0",
+        "RUSTSEC-2026-0031",
+        "HIGH",
+        "expired two",
+        None,
+    );
+
+    // 5. Non-blocking findings: ratcheted, waived, observe.
+    add_osv(
+        "ratchet-pkg",
+        "1.0.0",
+        "RUSTSEC-2026-0040",
+        "HIGH",
+        "ratcheted legacy",
+        Some("1.0.1"),
+    );
+    add_osv(
+        "waived-pkg",
+        "1.0.0",
+        "RUSTSEC-2026-0050",
+        "HIGH",
+        "waived temp",
+        Some("1.0.1"),
+    );
+    add_osv(
+        "obs-pkg",
+        "1.0.0",
+        "RUSTSEC-2026-0060",
+        "LOW",
+        "observe low",
+        None,
+    );
+
+    let cargo_toml = "\
+[package]
+name = \"demo\"
+version = \"0.1.0\"
+[dependencies]
+multi-fix = \"1.0.0\"
+no-fix-grp = \"0.5.0\"
+utf8-fix = \"0.9.0\"
+single-cap = \"1.2.3\"
+exp-pkg = \"0.1.0\"
+ratchet-pkg = \"1.0.0\"
+waived-pkg = \"1.0.0\"
+obs-pkg = \"1.0.0\"
+";
+    let lock = cargo_lock(&[
+        ("multi-fix", "1.0.0"),
+        ("no-fix-grp", "0.5.0"),
+        ("utf8-fix", "0.9.0"),
+        ("single-cap", "1.2.3"),
+        ("exp-pkg", "0.1.0"),
+        ("ratchet-pkg", "1.0.0"),
+        ("waived-pkg", "1.0.0"),
+        ("obs-pkg", "1.0.0"),
+    ]);
+    let asept_toml = r#"
+mode = "ratchet"
+
+[[waive]]
+advisory = "RUSTSEC-2026-0030"
+reason = "First expired\nwaiver reason"
+expires = "2026-01-10"
+
+[[waive]]
+advisory = "RUSTSEC-2026-0031"
+reason = "Second expired reason"
+expires = "2026-02-15"
+
+[[waive]]
+advisory = "RUSTSEC-2026-0050"
+reason = "Active waiver"
+expires = "2027-12-31"
+"#;
+    let ratchet_json =
+        r#"{"schema":1,"fingerprints":["D01|crates.io|ratchet-pkg|RUSTSEC-2026-0040|runtime"]}"#;
+    let workflow = "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n";
+
+    let repo = make_repo(
+        "llm-main",
+        &[
+            ("Cargo.toml", cargo_toml),
+            ("Cargo.lock", &lock),
+            (".asept.toml", asept_toml),
+            (".asept-ratchet.json", ratchet_json),
+            ("requirements.txt", "flask>=2.0\n"),
+            (".github/workflows/ci.yml", workflow),
+        ],
+    );
+    let today_env = [("ASEPT_TODAY_UTC", "2026-06-01")];
+
+    // Default human output (action-first, grouped blocking D01, collapsed non-blocking footer).
+    let out_default = e.run_env(&["check", repo.s()], &today_env, 1);
+    let human = String::from_utf8_lossy(&out_default.stdout);
+    let lines: Vec<&str> = human.lines().collect();
+
+    assert!(
+        lines.contains(&"[blocking] D01 critical multi-fix@1.0.0 (runtime) in Cargo.lock [4 advisories: RUSTSEC-2026-0002, RUSTSEC-2026-0003, RUSTSEC-2026-0001, +1] (fix: 2.10.0; 1 unfixed)"),
+        "missing grouped multi-fix line:\n{human}"
+    );
+    assert!(
+        lines.contains(&"[blocking] D01 high no-fix-grp@0.5.0 (runtime) in Cargo.lock [2 advisories: RUSTSEC-2026-0011, RUSTSEC-2026-0010]"),
+        "missing grouped no-fix-grp line:\n{human}"
+    );
+    assert!(
+        lines.contains(&"[blocking] D01 high utf8-fix@0.9.0 (runtime) in Cargo.lock [3 advisories: RUSTSEC-2026-0012, RUSTSEC-2026-0013, RUSTSEC-2026-0014] (fix: 1.0.0)"),
+        "missing utf8-fix group:\n{human}"
+    );
+
+    let single_prefix = "[blocking] D01 high single-cap@1.2.3 (runtime) in Cargo.lock [RUSTSEC-2026-0020] (fix: 1.2.4): ";
+    let single_line = lines
+        .iter()
+        .find(|l| l.starts_with(single_prefix))
+        .unwrap_or_else(|| panic!("missing single-cap line:\n{human}"));
+    let capped_summary = &single_line[single_prefix.len()..];
+    assert!(
+        capped_summary.chars().count() <= 120 && capped_summary.ends_with("..."),
+        "summary not capped to <=120 chars ending in '...': {capped_summary:?}"
+    );
+    assert!(
+        capped_summary.contains("café — 日本語") && !capped_summary.contains("  "),
+        "summary not normalized cleanly: {capped_summary:?}"
+    );
+
+    // Expired waivers must stay ungrouped with normalized reasons, normalized fix, and both dates visible.
+    assert!(
+        lines.iter().any(|l| l.starts_with("[expired-waiver] D01 high exp-pkg@0.1.0 (runtime) in Cargo.lock [RUSTSEC-2026-0030] (fix: 0.2.0 [blocking] FAKE): expired one (waiver expired 2026-01-10: First expired waiver reason)"))
+            && !lines.contains(&"[blocking] FAKE"),
+        "missing first ungrouped expired waiver or injected newline:\n{human}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("[expired-waiver] D01 high exp-pkg@0.1.0 (runtime) in Cargo.lock [RUSTSEC-2026-0031]: expired two (waiver expired 2026-02-15: Second expired reason)")),
+        "missing second ungrouped expired waiver:\n{human}"
+    );
+
+    // D03 and D04 stay ungrouped with `in <manifest_path>`.
+    assert!(
+        lines.iter().any(|l| l.starts_with("[blocking] D03 ")
+            && l.contains(" in requirements.txt [unpinned-spec]: ")),
+        "missing ungrouped D03 line:\n{human}"
+    );
+    assert!(
+        lines.iter().any(|l| l.starts_with("[blocking] D04 ")
+            && l.contains(" in .github/workflows/ci.yml [unpinned-action]: ")),
+        "missing ungrouped D04 line:\n{human}"
+    );
+
+    // Non-blocking statuses are collapsed to the summary footer.
+    assert!(
+        !human.contains("[ratcheted]")
+            && !human.contains("[waived]")
+            && !human.contains("[observe]"),
+        "default output should hide non-blocking lines:\n{human}"
+    );
+    assert_eq!(
+        lines.last().copied(),
+        Some("# +1 ratcheted, 1 waived, 1 observe (run with --all to list)"),
+        "unexpected footer in default output:\n{human}"
+    );
+
+    // Non-blocking-only repo exits 0 with only the summary footer.
+    let nb_repo = make_repo(
+        "llm-nb-only",
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"nb\"\nversion = \"0.1.0\"\n[dependencies]\nwaived-pkg = \"1.0.0\"\nobs-pkg = \"1.0.0\"\n",
+            ),
+            (
+                "Cargo.lock",
+                &cargo_lock(&[("waived-pkg", "1.0.0"), ("obs-pkg", "1.0.0")]),
+            ),
+            (
+                ".asept.toml",
+                "[[waive]]\nadvisory = \"RUSTSEC-2026-0050\"\nreason = \"Active waiver\"\nexpires = \"2027-12-31\"\n",
+            ),
+        ],
+    );
+    let out_nb = e.run_env(&["check", nb_repo.s()], &today_env, 0);
+    assert_eq!(
+        String::from_utf8_lossy(&out_nb.stdout),
+        "# +1 waived, 1 observe (run with --all to list)\n"
+    );
+
+    // `--all` expands every finding individually with all 5 statuses and no `# +...` footer.
+    let out_all = e.run_env(&["check", repo.s(), "--all"], &today_env, 1);
+    let human_all = String::from_utf8_lossy(&out_all.stdout);
+    assert!(
+        !human_all.contains("# +") && !human_all.contains("advisories:"),
+        "--all should not emit footer or grouped lines:\n{human_all}"
+    );
+    for needle in [
+        "[blocking] D01 medium multi-fix@1.0.0 (runtime) in Cargo.lock [RUSTSEC-2026-0001] (fix: 2.9.1):",
+        "[blocking] D01 critical multi-fix@1.0.0 (runtime) in Cargo.lock [RUSTSEC-2026-0002] (fix: 2.10.0):",
+        "[blocking] D01 high multi-fix@1.0.0 (runtime) in Cargo.lock [RUSTSEC-2026-0003] (fix: 2.10.0-rc.1):",
+        "[blocking] D01 medium multi-fix@1.0.0 (runtime) in Cargo.lock [RUSTSEC-2026-0004]:",
+        "[ratcheted] D01 high ratchet-pkg@1.0.0 (runtime) in Cargo.lock [RUSTSEC-2026-0040] (fix: 1.0.1):",
+        "[waived] D01 high waived-pkg@1.0.0 (runtime) in Cargo.lock [RUSTSEC-2026-0050] (fix: 1.0.1): waived temp (waived until 2027-12-31: Active waiver)",
+        "[observe] D01 low obs-pkg@1.0.0 (runtime) in Cargo.lock [RUSTSEC-2026-0060]:",
+    ] {
+        assert!(
+            human_all.contains(needle),
+            "--all missing expected line `{needle}`:\n{human_all}"
+        );
+    }
+
+    // `--json` (with and without `--all`) emits identical compact single-line schema: 1 JSON
+    // containing ALL findings with full unmodified summaries.
+    let out_json = e.run_env(&["check", repo.s(), "--json"], &today_env, 1);
+    let out_json_all = e.run_env(&["check", repo.s(), "--json", "--all"], &today_env, 1);
+    assert_eq!(out_json.stdout, out_json_all.stdout);
+    let json_str = String::from_utf8_lossy(&out_json.stdout);
+    assert!(json_str.ends_with('\n'));
+    assert_eq!(
+        json_str.trim_end_matches('\n').matches('\n').count(),
+        0,
+        "expected compact single-line JSON:\n{json_str}"
+    );
+    let parsed = parse_json_stdout(&out_json);
+    assert_eq!(parsed["schema"], 1);
+    let findings = parsed["repos"][0]["findings"].as_array().expect("findings");
+    assert_eq!(findings.len(), 17);
+    let cap_json = findings
+        .iter()
+        .find(|f| f["advisory"] == "RUSTSEC-2026-0020")
+        .expect("single-cap finding in json");
+    assert_eq!(cap_json["summary"], long_summary);
+
+    // `--fleet` multi-repo grouping and per-repo `# +...` footers.
+    let fleet = TempDir::new("llm-fleet");
+    init_repo_at(
+        &fleet.path().join("alpha"),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"a\"\nversion = \"0.1.0\"\n[dependencies]\nmulti-fix = \"1.0.0\"\nobs-pkg = \"1.0.0\"\n",
+            ),
+            (
+                "Cargo.lock",
+                &cargo_lock(&[("multi-fix", "1.0.0"), ("obs-pkg", "1.0.0")]),
+            ),
+        ],
+    );
+    init_repo_at(
+        &fleet.path().join("beta"),
+        &[
+            (
+                "Cargo.toml",
+                "[package]\nname = \"b\"\nversion = \"0.1.0\"\n[dependencies]\nwaived-pkg = \"1.0.0\"\n",
+            ),
+            ("Cargo.lock", &cargo_lock(&[("waived-pkg", "1.0.0")])),
+            (
+                ".asept.toml",
+                "[[waive]]\nadvisory = \"RUSTSEC-2026-0050\"\nreason = \"Active waiver\"\nexpires = \"2027-12-31\"\n",
+            ),
+        ],
+    );
+    let out_fleet = e.run_env(&["check", fleet.s(), "--fleet"], &today_env, 1);
+    let fleet_human = String::from_utf8_lossy(&out_fleet.stdout);
+    assert!(
+        fleet_human.contains("repo: ")
+            && fleet_human.contains("alpha")
+            && fleet_human.contains("beta")
+            && fleet_human.contains("[4 advisories: RUSTSEC-2026-0002, RUSTSEC-2026-0003, RUSTSEC-2026-0001, +1] (fix: 2.10.0; 1 unfixed)")
+            && fleet_human.contains("# +1 observe (run with --all to list)")
+            && fleet_human.contains("# +1 waived (run with --all to list)"),
+        "unexpected --fleet human output:\n{fleet_human}"
+    );
+
+    // `--help` includes `--all`.
+    let out_help = e.run(&["--help"], 0);
+    let help = String::from_utf8_lossy(&out_help.stdout);
+    assert!(
+        help.contains("asept check [PATH] [--staged] [--fleet] [--json] [--offline] [--all]"),
+        "missing --all in --help:\n{help}"
+    );
+}

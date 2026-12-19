@@ -7,7 +7,11 @@ use std::path::PathBuf;
 enum CommandAction {
     Help,
     Version,
-    Check { opts: CheckOptions, json: bool },
+    Check {
+        opts: CheckOptions,
+        json: bool,
+        all: bool,
+    },
     Seal(SealOptions),
 }
 
@@ -21,9 +25,9 @@ pub fn run_with_io<W1: Write, W2: Write>(args: &[String], stdout: &mut W1, stder
             let _ = writeln!(stdout, "asept {}", env!("CARGO_PKG_VERSION"));
             0
         }
-        Ok(CommandAction::Check { opts, json }) => match run_check(&opts) {
+        Ok(CommandAction::Check { opts, json, all }) => match run_check(&opts) {
             Ok(report) => {
-                if let Err(e) = render_report(&report, json, stdout, stderr) {
+                if let Err(e) = render_report(&report, json, all, stdout, stderr) {
                     let _ = writeln!(stderr, "asept: io error: {e}");
                     return 2;
                 }
@@ -117,13 +121,15 @@ fn parse_subcommand_args(
 }
 
 fn parse_check_args(args: &[String]) -> Result<CommandAction, AseptError> {
-    let (mut staged, mut fleet, mut json, mut offline) = (false, false, false, false);
+    let (mut staged, mut fleet, mut json, mut offline, mut all) =
+        (false, false, false, false, false);
     let target = match parse_subcommand_args(args, |flag| {
         match flag {
             "--staged" => staged = true,
             "--fleet" => fleet = true,
             "--json" => json = true,
             "--offline" => offline = true,
+            "--all" => all = true,
             _ => return false,
         }
         true
@@ -146,6 +152,7 @@ fn parse_check_args(args: &[String]) -> Result<CommandAction, AseptError> {
             offline,
         },
         json,
+        all,
     })
 }
 
@@ -167,7 +174,7 @@ const USAGE: &str = "\
 asept - multi-ecosystem dependency and supply-chain control plane
 
 USAGE:
-  asept check [PATH] [--staged] [--fleet] [--json] [--offline]
+  asept check [PATH] [--staged] [--fleet] [--json] [--offline] [--all]
   asept seal [PATH] [--local]
   asept --help | -h
   asept --version | -V

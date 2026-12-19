@@ -13,7 +13,7 @@ All internal modules remain private behind `src/lib.rs`, which exports only the 
 | `L2` | `discover`, `parsers` (`rust`, `js`, `python`, `go`, `actions`) | `discover`: `L0`, `policy`, `store`; `parsers`: `L0` | Git-tracked / staged / fleet repository discovery (`.aseptignore`, global/profile/repo `skip_if_file`, ignored build/vendor dirs) and ecosystem manifest/lockfile/workflow parsing |
 | `L3` | `osv` | `L0`, `store` | Keyless OSV.dev HTTP client (`POST /v1/querybatch`, `GET /v1/vulns/{id}`), 2-layer disk cache, retry backoff, per-key stale ages, and stale-cache/offline handling |
 | `L4` | `engine` | `L0`, `L1` (`policy`, `ratchet`), `L2`, `L3` | Linear pipeline: `discover -> parse -> fleet-deduplicated osv -> D01..D04 -> D02 triage + waivers + policy/ratchet -> CheckReport / SealReport` |
-| `L5` | `output` | `L0` | Quiet-by-default human output, `schema: 1` JSON output, seal summary output, and unconditional `stderr` warning emission |
+| `L5` | `output` | `L0` | Quiet-by-default action-first human output (package-grouped blocking `D01`, normalized summaries, `--all` expansion), compact single-line `schema: 1` JSON output, seal summary output, and unconditional `stderr` warning emission |
 | `L6` | `cli` | `L0`, `L4`, `L5` | Minimal hand-written CLI argument parser (`check`, `seal`) and exit-code mapping |
 
 ## Live Rule Table
@@ -40,7 +40,7 @@ Asept parses Git-tracked files statically without executing ecosystem toolchains
 ## CLI Contract
 
 ```text
-asept check [PATH] [--staged] [--fleet] [--json] [--offline]
+asept check [PATH] [--staged] [--fleet] [--json] [--offline] [--all]
 asept seal [PATH] [--local]
 asept --help | -h
 asept --version | -V
@@ -49,7 +49,8 @@ asept --version | -V
 - `PATH` defaults to `.` (current working directory). For single-repo `check` and `seal`, `PATH` is resolved to the enclosing Git repository root (`git rev-parse --show-toplevel`) so subdirectory invocations consistently load root policy, `.aseptignore`, and central/local ratchets.
 - `--staged` inspects Git-staged dependency/workflow changes (`git diff --cached --name-status --no-renames --diff-filter=AMTD -z`), catching additions, edits, symlink/submodule typechanges (`T`), renames (`D`+`A`), and deleted lockfiles (`D`, loading tracked subtree manifests from the index for `D03`). If no relevant surfaces are affected, exits `0` immediately with zero file reads and zero network calls.
 - `--fleet` traverses subdirectories under `PATH` for Git repositories, skipping `.git/`, `target/`, `node_modules/`, `.venv/`, `.worktrees/`, `.aseptignore` matches, and repos containing a `skip_if_file` marker (from global config, fleet root `.asept.toml`, matching `[[profile]]`, or repo `.asept.toml`). Fleet checks deduplicate OSV queries across all repositories sharing the same `cache_ttl_hours` while preserving exact per-repository `stale-cache` warnings.
-- `--json` emits `schema: 1` JSON to `stdout`.
+- `--json` emits compact single-line `schema: 1` JSON to `stdout` containing all findings losslessly (regardless of `--all`).
+- `--all` expands human output to list every finding individually across all statuses (including `ratcheted`, `waived`, and `observe`) without package grouping or summary footers.
 - `--offline` disables all outbound HTTP requests and evaluates strictly from local cache.
 - `asept seal [PATH] [--local]` seals current unwaived blocking finding fingerprints into the central ratchet (`~/.local/state/asept/ratchet.json` by default) or repo-local `.asept-ratchet.json` (`--local`).
 
@@ -131,7 +132,7 @@ Central ratchet path resolution: `$ASEPT_STATE_DIR/ratchet.json` -> `$XDG_STATE_
 
 Valid `status` values are `"blocking"`, `"expired-waiver"`, `"ratcheted"`, `"waived"`, and `"observe"`. For `"waived"` and `"expired-waiver"` findings, optional `"waiver_reason"` and `"waiver_expires"` string fields are included (omitted otherwise).
 
-In human mode, clean runs (`0` findings) produce empty `stdout`. Warnings are always printed to `stderr` in both human and `--json` modes.
+In human mode, clean runs (`0` findings) produce empty `stdout`. Default human output is action-first: multi-advisory `blocking` `D01` findings for the same `(ecosystem, manifest_path, package, version, scope)` are grouped into one line with max severity, up to 3 advisory IDs (plus `+N`), and natural-version max `(fix: ...)` (noting unfixed counts); single findings include `in <manifest_path>`, `(fix: ...)`, and single-line summaries normalized and capped to 120 characters; `expired-waiver`, `D03`, and `D04` stay ungrouped; and non-blocking `ratcheted`/`waived`/`observe` findings collapse into a `# +... (run with --all to list)` footer. Pass `--all` to list every finding individually, or `--json` for compact single-line `schema: 1` output with full unmodified summaries. Warnings are always printed to `stderr` in both human and `--json` modes.
 
 ## Two-Layer OSV Cache & Offline Semantics
 

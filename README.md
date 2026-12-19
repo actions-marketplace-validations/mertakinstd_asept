@@ -180,9 +180,11 @@ Exclude subtrees or fleet repos via `.aseptignore` globs (`fixtures/`, `vendor/*
 <summary><strong>CLI flags, JSON output (<code>schema: 1</code>), and environment variables</strong></summary>
 
 ```text
-asept check [PATH] [--staged] [--fleet] [--json] [--offline]
+asept check [PATH] [--staged] [--fleet] [--json] [--offline] [--all]
 asept seal [PATH] [--local]
 ```
+
+Default human output is action-first (grouping multi-advisory blocking `D01` findings per package with manifest paths, fix versions, and 120-char normalized summaries, while collapsing `ratcheted`/`waived`/`observe` findings into a footer). Pass `--all` to list every finding individually, or `--json` for compact single-line `schema: 1` output with full unmodified summaries.
 
 | Variable | Effect |
 | :--- | :--- |
