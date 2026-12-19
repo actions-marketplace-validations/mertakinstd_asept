@@ -6,6 +6,16 @@
   </picture>
 </p>
 
+<div align="center">
+
+[![GitHub Release](https://img.shields.io/github/v/release/mertakinstd/asept?style=flat-square&logo=github&logoColor=F2F5F8&label=Release&labelColor=131B25&color=2DD4BF)](https://github.com/mertakinstd/asept/releases/latest)
+[![PyPI](https://img.shields.io/pypi/v/asept?style=flat-square&logo=pypi&logoColor=F2F5F8&label=PyPI&labelColor=131B25&color=3776AB)](https://pypi.org/project/asept/)
+[![npm](https://img.shields.io/npm/v/%40mertakin%2Fasept?style=flat-square&logo=npm&logoColor=F2F5F8&label=npm&labelColor=131B25&color=CB3837)](https://www.npmjs.com/package/@mertakin/asept)
+[![crates.io](https://img.shields.io/crates/v/asept?style=flat-square&logo=rust&logoColor=F2F5F8&label=crates.io&labelColor=131B25&color=DEA584)](https://crates.io/crates/asept)
+[![GitHub Actions Marketplace](https://img.shields.io/badge/GitHub_Action-Marketplace-2DD4BF?style=flat-square&logo=githubactions&logoColor=F2F5F8&labelColor=131B25)](https://github.com/marketplace/actions/asept-supply-chain-check)
+
+</div>
+
 <p align="center">
   <a href="#install--quick-start">Quick start</a> &nbsp;·&nbsp;
   <a href="#why-asept">Why Asept</a> &nbsp;·&nbsp;
@@ -40,6 +50,19 @@ Or install globally:
 - **Cargo prebuilt:** `cargo binstall asept` ([cargo-binstall](https://github.com/cargo-bins/cargo-binstall))
 - **Cargo from source** (`Rust 1.89+`): `cargo install asept --locked`
 - **Prebuilt binaries:** Linux (`x86_64`/`aarch64`, `gnu` & static `musl`), macOS (Apple Silicon & Intel), and Windows (`x86_64`) on [GitHub Releases](https://github.com/mertakinstd/asept/releases) (`SHA256SUMS` + build provenance attestations).
+
+<details>
+<summary><strong>Supported prebuilt platforms by install channel</strong></summary>
+
+| Platform | Arch | PyPI (`uvx`/`pip`) | npm (`npx`) | `cargo binstall` & GitHub Releases |
+| :--- | :--- | :---: | :---: | :---: |
+| **Linux** | `x86_64` | Yes (`musl`) | Yes (`musl`) | `gnu` & static `musl` |
+| **Linux** | `aarch64` | Yes (`musl`) | Yes (`musl`) | `gnu` & static `musl` |
+| **macOS** | `arm64` (Apple Silicon) | Yes | Yes | Yes |
+| **macOS** | `x86_64` (Intel) | Yes | Yes | Yes |
+| **Windows** | `x86_64` | Yes | Yes | Yes (`.zip`) |
+
+</details>
 
 Four commands cover local pre-commit, CI, and multi-repo audits:
 
