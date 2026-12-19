@@ -1,7 +1,7 @@
 use super::common::{
     JsDepMap, ParsedJsEntry, collect_package_json_scopes, emit_deduped_js_deps,
     extract_npm_alias_name, has_unclosed_quote, is_concrete_semver_like, is_local_js_protocol,
-    is_non_standard_npm_spec, is_standard_yarn_url, parse_checked_yaml_kv,
+    is_non_standard_npm_spec, is_standard_yarn_tarball_url, parse_checked_yaml_kv,
     propagate_scopes_by_name, record_js_entry, split_npm_name_and_spec, strip_quotes,
 };
 use crate::ir::{Ecosystem, Scope};
@@ -77,6 +77,16 @@ pub(super) fn parse(
             continue;
         }
         if let Some(name) = entry_package_name(entry) {
+            for spec in &entry.specifiers {
+                if let Some((spec_name, _)) = split_npm_name_and_spec(spec)
+                    && spec_name != name
+                {
+                    edges
+                        .entry(spec_name.to_string())
+                        .or_default()
+                        .push(name.clone());
+                }
+            }
             edges
                 .entry(name)
                 .or_default()
@@ -96,12 +106,12 @@ pub(super) fn parse(
             continue;
         };
         let scope = propagated.get(&name).copied().unwrap_or(Scope::Runtime);
-        let non_std_source = non_standard_yarn_source(&entry, is_berry);
         let version = entry
             .version
             .as_deref()
             .filter(|v| is_concrete_semver_like(v))
             .map(String::from);
+        let non_std_source = non_standard_yarn_source(&entry, is_berry, &name, version.as_deref());
 
         if !record_js_entry(
             path,
@@ -440,9 +450,64 @@ fn is_allowed_berry_patch_ref(patch_ref: &str) -> bool {
         || !s.contains(':')
 }
 
-fn is_standard_berry_locator(locator: &str) -> bool {
-    if starts_with_ignore_ascii_case(locator, "npm:") {
-        return true;
+fn decode_berry_inner_locator(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            match (bytes[i + 1], bytes[i + 2]) {
+                (b'4', b'0') => {
+                    out.push('@');
+                    i += 3;
+                    continue;
+                }
+                (b'2', b'f' | b'F') => {
+                    out.push('/');
+                    i += 3;
+                    continue;
+                }
+                (b'3', b'a' | b'A') => {
+                    out.push(':');
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(ch) = s[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+fn specifier_authorizes_name(spec: &str, res_name: &str) -> bool {
+    let Some((spec_name, range)) = split_npm_name_and_spec(spec) else {
+        return false;
+    };
+    spec_name == res_name || extract_npm_alias_name(range).as_deref() == Some(res_name)
+}
+
+fn is_standard_berry_locator(res: &str, specifiers: &[String], version: Option<&str>) -> bool {
+    let Some(ver) = version else {
+        return false;
+    };
+    let Some((res_name, locator)) = split_npm_name_and_spec(res) else {
+        return false;
+    };
+    if specifiers.is_empty()
+        || !specifiers
+            .iter()
+            .all(|spec| specifier_authorizes_name(spec, res_name))
+    {
+        return false;
+    }
+    if let Some(npm_ver) = strip_prefix_ignore_ascii_case(locator, "npm:") {
+        return npm_ver == ver;
     }
     if let Some(rest) = strip_prefix_ignore_ascii_case(locator, "patch:") {
         let Some((inner, patch_ref)) = rest.split_once('#') else {
@@ -452,25 +517,29 @@ fn is_standard_berry_locator(locator: &str) -> bool {
         if !patch_paths.split('&').all(is_allowed_berry_patch_ref) {
             return false;
         }
-        if let Some((_, inner_spec)) = split_npm_name_and_spec(inner) {
-            let decoded_inner = percent_decode(inner_spec);
-            return starts_with_ignore_ascii_case(&decoded_inner, "npm:");
+        let decoded_inner = decode_berry_inner_locator(inner);
+        if let Some((inner_name, inner_spec)) = split_npm_name_and_spec(&decoded_inner) {
+            return inner_name == res_name
+                && strip_prefix_ignore_ascii_case(inner_spec, "npm:") == Some(ver);
         }
         return false;
     }
     false
 }
 
-fn non_standard_yarn_source(entry: &YarnEntry, is_berry: bool) -> Option<String> {
+fn non_standard_yarn_source(
+    entry: &YarnEntry,
+    is_berry: bool,
+    name: &str,
+    version: Option<&str>,
+) -> Option<String> {
     if is_berry && let Some(res) = entry.resolution.as_deref() {
-        let Some((_, locator)) = split_npm_name_and_spec(res) else {
-            return Some(res.to_string());
-        };
-        return (!is_standard_berry_locator(locator)).then(|| res.to_string());
+        return (!is_standard_berry_locator(res, &entry.specifiers, version))
+            .then(|| res.to_string());
     }
 
     if let Some(url) = entry.resolved.as_deref() {
-        if !is_standard_yarn_url(url) {
+        if !is_standard_yarn_tarball_url(url, name, version) {
             return Some(url.to_string());
         }
         return None;

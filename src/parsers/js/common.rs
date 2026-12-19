@@ -297,13 +297,51 @@ pub(super) fn push_js_d04(
     }
 }
 
-pub(super) fn is_standard_npm_url(url: &str) -> bool {
-    starts_with_ignore_ascii_case(url, STANDARD_NPM_PREFIX)
+fn matches_npm_tarball_path(rest: &str, name: &str, version: Option<&str>) -> bool {
+    let Some(ver) = version else {
+        return false;
+    };
+    let path = rest.split('#').next().unwrap_or(rest);
+    let Some((pkg_part, file_part)) = path.split_once("/-/") else {
+        return false;
+    };
+    let expected_base = if let Some((scope_with_at, unscoped)) = name.split_once('/') {
+        let Some(scope) = scope_with_at.strip_prefix('@') else {
+            return false;
+        };
+        let pkg_matches = pkg_part == name
+            || pkg_part
+                .strip_prefix('@')
+                .or_else(|| pkg_part.strip_prefix("%40"))
+                .and_then(|s| s.strip_prefix(scope))
+                .and_then(|s| s.strip_prefix("%2f").or_else(|| s.strip_prefix("%2F")))
+                .is_some_and(|s| s == unscoped);
+        if !pkg_matches {
+            return false;
+        }
+        unscoped
+    } else {
+        if pkg_part != name {
+            return false;
+        }
+        name
+    };
+    file_part
+        .strip_prefix(expected_base)
+        .and_then(|s| s.strip_prefix('-'))
+        .and_then(|s| s.strip_prefix(ver))
+        .is_some_and(|s| s == ".tgz")
 }
 
-pub(super) fn is_standard_yarn_url(url: &str) -> bool {
-    starts_with_ignore_ascii_case(url, STANDARD_NPM_PREFIX)
-        || starts_with_ignore_ascii_case(url, STANDARD_YARN_PREFIX)
+pub(super) fn is_standard_npm_tarball_url(url: &str, name: &str, version: Option<&str>) -> bool {
+    strip_prefix_ignore_ascii_case(url, STANDARD_NPM_PREFIX)
+        .is_some_and(|rest| matches_npm_tarball_path(rest, name, version))
+}
+
+pub(super) fn is_standard_yarn_tarball_url(url: &str, name: &str, version: Option<&str>) -> bool {
+    strip_prefix_ignore_ascii_case(url, STANDARD_NPM_PREFIX)
+        .or_else(|| strip_prefix_ignore_ascii_case(url, STANDARD_YARN_PREFIX))
+        .is_some_and(|rest| matches_npm_tarball_path(rest, name, version))
 }
 
 pub(super) fn is_local_js_protocol(spec: &str) -> bool {

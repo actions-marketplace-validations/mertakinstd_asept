@@ -1,7 +1,7 @@
 use super::common::{
     JsDepMap, ParsedJsEntry, collect_package_json_scopes, emit_deduped_js_deps,
     extract_npm_alias_name, is_concrete_semver_like, is_local_js_protocol,
-    is_non_standard_npm_spec, is_standard_npm_url, parse_checked_yaml_kv, parse_yaml_kv,
+    is_non_standard_npm_spec, is_standard_npm_tarball_url, parse_checked_yaml_kv, parse_yaml_kv,
     propagate_scopes_by_name, record_js_entry, split_npm_name_and_spec, split_npm_name_version,
     strip_quotes,
 };
@@ -375,10 +375,6 @@ pub(super) fn parse(
     let mut has_unparseable_entry = false;
 
     for pkg in packages {
-        if is_local_pnpm_package(&pkg) {
-            continue;
-        }
-
         let split = split_npm_name_version(&pkg.raw_key);
         let name = pkg
             .explicit_name
@@ -400,13 +396,17 @@ pub(super) fn parse(
                     .filter(|v| is_concrete_semver_like(v))
             });
 
+        let non_std_source = non_standard_pnpm_source(&pkg, &name, version.as_deref());
+        if is_local_pnpm_package(&pkg, non_std_source.is_some()) {
+            continue;
+        }
+
         let scope = match (propagated.get(&name).copied(), pkg.dev) {
             (Some(Scope::Runtime), _) | (_, Some(false)) => Scope::Runtime,
             (_, Some(true)) | (Some(Scope::Dev), None) => Scope::Dev,
             _ => Scope::Runtime,
         };
 
-        let non_std_source = non_standard_pnpm_source(&pkg);
         if !record_js_entry(
             path,
             ParsedJsEntry {
@@ -454,7 +454,7 @@ fn parse_pnpm_lockfile_major(raw: &str) -> Option<u32> {
     parts.all(is_digits).then(|| major.parse().ok()).flatten()
 }
 
-fn is_local_pnpm_package(pkg: &PnpmPackage) -> bool {
+fn is_local_pnpm_package(pkg: &PnpmPackage, has_non_std: bool) -> bool {
     let has_local_tarball = pkg
         .resolution
         .tarball
@@ -462,7 +462,7 @@ fn is_local_pnpm_package(pkg: &PnpmPackage) -> bool {
         .is_some_and(|u| starts_with_ignore_ascii_case(u, "file:"));
     if ((pkg.resolution.integrity.is_some() || pkg.resolution.tarball.is_some())
         && !has_local_tarball)
-        || non_standard_pnpm_source(pkg).is_some()
+        || has_non_std
     {
         return false;
     }
@@ -479,7 +479,11 @@ fn is_local_pnpm_package(pkg: &PnpmPackage) -> bool {
     split_npm_name_and_spec(key).is_some_and(|(_, spec)| is_local_js_protocol(spec))
 }
 
-fn non_standard_pnpm_source(pkg: &PnpmPackage) -> Option<String> {
+fn non_standard_pnpm_source(
+    pkg: &PnpmPackage,
+    name: &str,
+    version: Option<&str>,
+) -> Option<String> {
     if pkg.resolution.res_type.as_deref() == Some("git") {
         return Some(
             pkg.resolution
@@ -494,7 +498,7 @@ fn non_standard_pnpm_source(pkg: &PnpmPackage) -> Option<String> {
     if let Some(tarball) = pkg.resolution.tarball.as_ref()
         && !starts_with_ignore_ascii_case(tarball, "file:")
     {
-        if !is_standard_npm_url(tarball) {
+        if !is_standard_npm_tarball_url(tarball, name, version) {
             return Some(tarball.clone());
         }
         return None;

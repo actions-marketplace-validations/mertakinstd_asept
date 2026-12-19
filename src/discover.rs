@@ -373,7 +373,15 @@ fn load_staged_companion_manifests(
 ) {
     let pairs: &[(&[&str], &str)] = &[
         (&["Cargo.lock"], "Cargo.toml"),
-        (&["pnpm-lock.yaml", "yarn.lock", "bun.lock"], "package.json"),
+        (
+            &[
+                "package-lock.json",
+                "pnpm-lock.yaml",
+                "yarn.lock",
+                "bun.lock",
+            ],
+            "package.json",
+        ),
         (&["go.sum"], "go.mod"),
     ];
     for &(lock_names, manifest_name) in pairs {

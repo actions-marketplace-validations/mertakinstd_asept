@@ -9,8 +9,9 @@ use crate::parsers::common::{
     starts_with_ignore_ascii_case,
 };
 use common::{
-    JS_LOCKFILES, JsDepMap, PackageJson, ParsedJsEntry, emit_deduped_js_deps,
-    is_concrete_semver_like, is_non_standard_npm_spec, is_standard_npm_url, push_js_d04,
+    JS_LOCKFILES, JsDepMap, PackageJson, ParsedJsEntry, collect_package_json_scopes,
+    emit_deduped_js_deps, extract_npm_alias_name, is_concrete_semver_like,
+    is_non_standard_npm_spec, is_standard_npm_tarball_url, propagate_scopes_by_name, push_js_d04,
     record_js_entry,
 };
 use serde::Deserialize;
@@ -35,6 +36,14 @@ struct LockEntry {
     #[serde(default)]
     link: bool,
     resolved: Option<String>,
+    #[serde(default)]
+    dependencies: HashMap<String, String>,
+    #[serde(default, rename = "optionalDependencies")]
+    optional_dependencies: HashMap<String, String>,
+    #[serde(default, rename = "peerDependencies")]
+    peer_dependencies: HashMap<String, String>,
+    #[serde(default, rename = "devDependencies")]
+    dev_dependencies: HashMap<String, String>,
 }
 
 pub fn parse(
@@ -46,7 +55,9 @@ pub fn parse(
     let mut d04_seen: HashSet<(String, Scope)> = HashSet::new();
     for (path, content) in files {
         match Path::new(path).file_name().and_then(|s| s.to_str()) {
-            Some("package-lock.json") => parse_package_lock(path, content, &mut d04_seen, out),
+            Some("package-lock.json") => {
+                parse_package_lock(path, content, files, tracked_paths, &mut d04_seen, out);
+            }
             Some("pnpm-lock.yaml") => {
                 pnpm::parse(path, content, files, tracked_paths, &mut d04_seen, out);
             }
@@ -127,6 +138,8 @@ fn parse_package_json(
 fn parse_package_lock(
     path: &str,
     content: &str,
+    files: &BTreeMap<String, String>,
+    tracked_paths: &HashSet<String>,
     d04_seen: &mut HashSet<(String, Scope)>,
     out: &mut ParsedSurface,
 ) {
@@ -157,6 +170,72 @@ fn parse_package_lock(
         return;
     };
 
+    let mut seeds = collect_package_json_scopes(path, files, tracked_paths);
+    let mut edges: HashMap<String, Vec<String>> = HashMap::new();
+
+    for (key, entry) in &packages {
+        if entry.link {
+            continue;
+        }
+        if !key.contains("node_modules/") {
+            for (dep_name, spec) in entry
+                .dependencies
+                .iter()
+                .chain(entry.optional_dependencies.iter())
+                .chain(entry.peer_dependencies.iter())
+            {
+                seeds.runtime.insert(dep_name.clone());
+                if let Some(real) = extract_npm_alias_name(spec) {
+                    seeds.runtime.insert(real);
+                }
+            }
+            for (dep_name, spec) in &entry.dev_dependencies {
+                seeds.dev.insert(dep_name.clone());
+                if let Some(real) = extract_npm_alias_name(spec) {
+                    seeds.dev.insert(real);
+                }
+            }
+            continue;
+        }
+        let name = extract_npm_name(key, entry.name.as_deref());
+        if name.is_empty() {
+            continue;
+        }
+        if let Some((_, install_name)) = key.rsplit_once("node_modules/")
+            && !install_name.is_empty()
+            && install_name != name
+        {
+            edges
+                .entry(install_name.to_string())
+                .or_default()
+                .push(name.clone());
+        }
+        for (dep_name, spec) in entry
+            .dependencies
+            .iter()
+            .chain(entry.optional_dependencies.iter())
+        {
+            let list = edges.entry(name.clone()).or_default();
+            list.push(dep_name.clone());
+            if let Some(real) = extract_npm_alias_name(spec) {
+                list.push(real);
+            }
+        }
+        if let Some(last_nm_idx) = key.rfind("node_modules/") {
+            let parent_key = key[..last_nm_idx].trim_end_matches('/');
+            if parent_key.contains("node_modules/") {
+                let parent_name = extract_npm_name(
+                    parent_key,
+                    packages.get(parent_key).and_then(|p| p.name.as_deref()),
+                );
+                if !parent_name.is_empty() {
+                    edges.entry(parent_name).or_default().push(name);
+                }
+            }
+        }
+    }
+
+    let propagated = propagate_scopes_by_name(&seeds.runtime, &seeds.dev, &edges);
     let mut dedup: JsDepMap = BTreeMap::new();
     let mut has_unparseable_entry = false;
 
@@ -175,7 +254,9 @@ fn parse_package_lock(
         if name.is_empty() {
             continue;
         }
-        let scope = if entry.dev || entry.dev_optional {
+        let scope = if propagated.get(&name) == Some(&Scope::Runtime) {
+            Scope::Runtime
+        } else if entry.dev || entry.dev_optional {
             Scope::Dev
         } else {
             Scope::Runtime
@@ -188,15 +269,15 @@ fn parse_package_lock(
         let ver_non_std = raw_ver
             .filter(|v| is_non_standard_npm_spec(v))
             .map(String::from);
-        let resolved_non_std = entry
-            .resolved
-            .as_deref()
-            .filter(|url| !is_standard_npm_url(url))
-            .map(String::from);
-        let non_std_source = resolved_non_std.or(ver_non_std);
         let version = raw_ver
             .filter(|v| is_concrete_semver_like(v))
             .map(String::from);
+        let resolved_non_std = entry
+            .resolved
+            .as_deref()
+            .filter(|url| !is_standard_npm_tarball_url(url, &name, version.as_deref()))
+            .map(String::from);
+        let non_std_source = resolved_non_std.or(ver_non_std);
 
         if !record_js_entry(
             path,

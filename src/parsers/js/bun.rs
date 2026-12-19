@@ -1,8 +1,8 @@
 use super::common::{
     JsDepMap, ParsedJsEntry, collect_package_json_scopes, emit_deduped_js_deps,
     extract_npm_alias_name, is_concrete_semver_like, is_local_js_protocol,
-    is_non_standard_npm_spec, is_standard_npm_url, propagate_scopes_by_name, record_js_entry,
-    split_npm_name_and_spec,
+    is_non_standard_npm_spec, is_standard_npm_tarball_url, propagate_scopes_by_name,
+    record_js_entry, split_npm_name_and_spec,
 };
 use crate::ir::{Ecosystem, Scope};
 use crate::parsers::common::{ParsedSurface, push_unparseable_d03};
@@ -167,19 +167,19 @@ fn parse_bun_package_entry(
         edges.entry(name.clone()).or_default().extend(dep_names);
     }
 
+    let ver_candidate = raw_spec.split('(').next().unwrap_or(raw_spec).trim();
+    let concrete_version =
+        is_concrete_semver_like(ver_candidate).then(|| ver_candidate.to_string());
+
     let non_std_source = if is_non_standard_npm_spec(raw_spec) {
         Some(raw_spec.to_string())
     } else if let Some(url) = url_opt
-        && !is_standard_npm_url(url)
+        && !is_standard_npm_tarball_url(url, &name, concrete_version.as_deref())
     {
         Some(url.to_string())
     } else {
         None
     };
-
-    let ver_candidate = raw_spec.split('(').next().unwrap_or(raw_spec).trim();
-    let concrete_version =
-        is_concrete_semver_like(ver_candidate).then(|| ver_candidate.to_string());
 
     Ok(Some(BunEntry {
         name,

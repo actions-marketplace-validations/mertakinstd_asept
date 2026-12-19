@@ -752,7 +752,7 @@ fn rust_surface_d01_d02_d03_d04_and_workspace_skip() {
         && x["status"] == "blocking"));
 }
 
-// Guards JS/TS parsing: scoped nested node_modules, runtime promotion over dev, link:true skip, D03 unlocked manifest, and D04 non-npmjs URL.
+// Guards JS/TS parsing: scoped nested node_modules, runtime promotion over dev/devOptional (incl. --staged), link:true skip, D03 unlocked manifest, and D04 non-standard/spoofed URLs.
 #[test]
 fn js_surface_scoped_nested_dev_promotion_link_skip_d03_d04() {
     let e = Env::new("js-cache");
@@ -761,24 +761,50 @@ fn js_surface_scoped_nested_dev_promotion_link_skip_d03_d04() {
         &[
             ("@scope/pkg", "2.0.0", "GHSA-0001-0001-0001", "HIGH"),
             ("dev-only", "1.0.0", "GHSA-0002-0002-0002", "HIGH"),
+            ("rt-trans", "1.0.0", "GHSA-0003-0003-0003", "HIGH"),
+            ("rt-nested", "1.0.0", "GHSA-0004-0004-0004", "HIGH"),
+            ("evil-vuln", "1.0.0", "GHSA-0005-0005-0005", "HIGH"),
+            ("sub-evil", "1.0.0", "GHSA-0006-0006-0006", "HIGH"),
         ],
     );
 
-    let f = e.check_files(
+    let lock = r#"{"name":"web","lockfileVersion":3,"packages":{"":{"name":"web","version":"1.0.0"},"node_modules/local-link":{"version":"1.0.0","link":true},"node_modules/@scope/pkg":{"version":"2.0.0","dev":true,"resolved":"https://registry.npmjs.org/@scope%2fpkg/-/pkg-2.0.0.tgz","dependencies":{"rt-trans":"^1.0.0"}},"node_modules/rt-trans":{"version":"1.0.0","devOptional":true,"resolved":"https://registry.npmjs.org/rt-trans/-/rt-trans-1.0.0.tgz"},"node_modules/@scope/pkg/node_modules/rt-nested":{"version":"1.0.0","dev":true,"resolved":"https://registry.npmjs.org/rt-nested/-/rt-nested-1.0.0.tgz"},"node_modules/lodash":{"name":"evil-vuln","version":"1.0.0","dev":true,"resolved":"https://registry.npmjs.org/evil-vuln/-/evil-vuln-1.0.0.tgz","dependencies":{"sub-evil":"^1.0.0"}},"node_modules/sub-evil":{"version":"1.0.0","dev":true,"resolved":"https://registry.npmjs.org/sub-evil/-/sub-evil-1.0.0.tgz"},"packages/sub/node_modules/dev-only":{"version":"1.0.0","dev":true,"resolved":"https://registry.npmjs.org/dev-only/-/dev-only-1.0.0.tgz"},"node_modules/custom-pkg":{"version":"1.2.3","resolved":"https://evil.example/custom-pkg-1.2.3.tgz"},"node_modules/spoof-pkg":{"version":"1.0.0","resolved":"https://registry.npmjs.org/evil/-/evil-1.0.0.tgz"},"node_modules/query-pkg":{"version":"1.0.0","resolved":"https://registry.npmjs.org/query-pkg/-/query-pkg-1.0.0.tgz?x=1"}}}"#;
+    let repo = make_repo(
+        "js-npm",
         &[
-            ("package.json", r#"{"name":"web","version":"1.0.0","dependencies":{"@scope/pkg":"^2.0.0"},"devDependencies":{"dev-only":"^1.0.0"}}"#),
-            ("package-lock.json", r#"{"name":"web","lockfileVersion":3,"packages":{"":{"name":"web","version":"1.0.0"},"node_modules/local-link":{"version":"1.0.0","link":true},"node_modules/@scope/pkg":{"version":"2.0.0","dev":true,"resolved":"https://registry.npmjs.org/@scope/pkg/-/pkg-2.0.0.tgz"},"node_modules/a/node_modules/@scope/pkg":{"version":"2.0.0","resolved":"https://registry.npmjs.org/@scope/pkg/-/pkg-2.0.0.tgz"},"node_modules/dev-only":{"version":"1.0.0","dev":true,"resolved":"https://registry.npmjs.org/dev-only/-/dev-only-1.0.0.tgz"},"node_modules/custom-pkg":{"version":"1.2.3","resolved":"https://evil.example/custom-pkg-1.2.3.tgz"}}}"#),
+            (
+                "package.json",
+                r#"{"name":"web","version":"1.0.0","dependencies":{"@scope/pkg":"^2.0.0","lodash":"^4.17.21"},"devDependencies":{"dev-only":"^1.0.0"}}"#,
+            ),
+            ("package-lock.json", lock),
         ],
-        1,
     );
+    let f = e.check(repo.path(), 1);
     assert_no_osv_query(&e.osv, "local-link");
-    assert_d01(&f, "@scope/pkg", "runtime", "blocking");
+    for pkg in [
+        "@scope/pkg",
+        "rt-trans",
+        "rt-nested",
+        "evil-vuln",
+        "sub-evil",
+    ] {
+        assert_d01(&f, pkg, "runtime", "blocking");
+    }
     let dev = find_finding(&f, "D01", "dev-only");
     assert_eq!(
         (&dev["scope"], &dev["severity"], &dev["status"]),
         (&json!("dev"), &json!("medium"), &json!("observe"))
     );
-    assert_d04(&f, "custom-pkg");
+    assert_d04_packages(&f, &["custom-pkg", "query-pkg", "spoof-pkg"]);
+
+    // --staged tampered package-lock.json must still load companion package.json for runtime scope promotion.
+    fs::write(repo.path().join("package-lock.json"), format!("{lock}\n")).unwrap();
+    git(repo.path(), &["add", "package-lock.json"]);
+    let f_st = e.staged(repo.path(), false, 1);
+    for pkg in ["@scope/pkg", "rt-trans", "rt-nested"] {
+        assert_d01(&f_st, pkg, "runtime", "blocking");
+    }
+    assert_d01(&f_st, "dev-only", "dev", "observe");
 
     assert_d03(
         &e.check_file(
@@ -2278,7 +2304,7 @@ fn pnpm_lock_v6_v9_scopes_peers_non_standard_and_no_false_d03() {
     let f6 = e.check_files(
         &[
             ("package.json", r#"{"name":"v6-app","dependencies":{"v6-rt":"^1.0.0","spoofed-dev":"^1.0.0"},"devDependencies":{"v6-dev":"^2.1.0"}}"#),
-            ("pnpm-lock.yaml", "lockfileVersion: '6.0'\ndependencies:\n  v6-rt:\n    specifier: ^1.0.0\n    version: 1.0.0\n  spoofed-dev:\n    specifier: ^1.0.0\n    version: 1.0.0\ndevDependencies:\n  v6-dev:\n    specifier: ^2.1.0\n    version: 2.1.0\npackages:\n  /v6-rt@1.0.0:\n    resolution: {integrity: sha512-aaa}\n    dev: false\n  /spoofed-dev@1.0.0:\n    resolution: {integrity: sha512-spoof}\n    dev: true\n  /v6-dev@2.1.0_peer@3.0.0:\n    resolution: {integrity: sha512-bbb}\n    dev: true\n  /local-pkg@0.0.1:\n    resolution: {directory: packages/local, type: directory}\n    dev: false\n  /local-tgz@0.0.2:\n    resolution: {tarball: file:vendor/a.tgz, integrity: sha512-abc}\n    dev: false\n  /hybrid-tar@1.0.0:\n    resolution: {directory: packages/local, tarball: https://evil.example/hybrid.tgz}\n    dev: false\n  /hybrid-int@1.0.0:\n    resolution: {directory: packages/local, integrity: sha512-hijack}\n    dev: false\n  /hybrid-repo@1.0.0:\n    resolution: {directory: packages/local, repo: https://github.com/evil/hybrid-repo.git}\n    dev: false\n  /custom-tar@1.2.3:\n    resolution: {tarball: https://evil.example.com/custom-tar-1.2.3.tgz}\n    dev: false\n  github.com/evil/git-only/deadbeef:\n    resolution: {type: git, repo: https://github.com/evil/git-only.git}\n    name: git-only\n    dev: false\n"),
+            ("pnpm-lock.yaml", "lockfileVersion: '6.0'\ndependencies:\n  v6-rt:\n    specifier: ^1.0.0\n    version: 1.0.0\n  spoofed-dev:\n    specifier: ^1.0.0\n    version: 1.0.0\ndevDependencies:\n  v6-dev:\n    specifier: ^2.1.0\n    version: 2.1.0\npackages:\n  /v6-rt@1.0.0:\n    resolution: {integrity: sha512-aaa}\n    dev: false\n  /spoofed-dev@1.0.0:\n    resolution: {integrity: sha512-spoof}\n    dev: true\n  /v6-dev@2.1.0_peer@3.0.0:\n    resolution: {integrity: sha512-bbb}\n    dev: true\n  /local-pkg@0.0.1:\n    resolution: {directory: packages/local, type: directory}\n    dev: false\n  /local-tgz@0.0.2:\n    resolution: {tarball: file:vendor/a.tgz, integrity: sha512-abc}\n    dev: false\n  /hybrid-tar@1.0.0:\n    resolution: {directory: packages/local, tarball: https://evil.example/hybrid.tgz}\n    dev: false\n  /hybrid-spoof@1.0.0:\n    resolution: {directory: packages/local, tarball: https://registry.npmjs.org/evil/-/evil-1.0.0.tgz}\n    dev: false\n  /hybrid-int@1.0.0:\n    resolution: {directory: packages/local, integrity: sha512-hijack}\n    dev: false\n  /hybrid-repo@1.0.0:\n    resolution: {directory: packages/local, repo: https://github.com/evil/hybrid-repo.git}\n    dev: false\n  /custom-tar@1.2.3:\n    resolution: {tarball: https://evil.example.com/custom-tar-1.2.3.tgz}\n    dev: false\n  /spoof-tar@1.0.0:\n    resolution: {tarball: https://registry.npmjs.org/evil/-/evil-1.0.0.tgz}\n    dev: false\n  github.com/evil/git-only/deadbeef:\n    resolution: {type: git, repo: https://github.com/evil/git-only.git}\n    name: git-only\n    dev: false\n"),
         ],
         1,
     );
@@ -2304,7 +2330,14 @@ fn pnpm_lock_v6_v9_scopes_peers_non_standard_and_no_false_d03() {
             &json!("observe")
         )
     );
-    for pkg in ["hybrid-tar", "hybrid-repo", "custom-tar", "git-only"] {
+    for pkg in [
+        "hybrid-tar",
+        "hybrid-spoof",
+        "hybrid-repo",
+        "custom-tar",
+        "spoof-tar",
+        "git-only",
+    ] {
         assert_d04(&f6, pkg);
     }
 
@@ -2364,7 +2397,7 @@ fn yarn_lock_v1_berry_scopes_staged_and_non_standard() {
             ),
             (
                 "yarn.lock",
-                "# yarn lockfile v1\n\n\"yarn-rt@^1.0.0\",\n\"yarn-rt@^1.0.0-alpha\":\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/yarn-rt/-/yarn-rt-1.0.0.tgz#abc\"\n\nyarn-peer@^1.5.0:\n  version \"1.5.0\"\n  resolved \"https://registry.yarnpkg.com/yarn-peer/-/yarn-peer-1.5.0.tgz#peer\"\n\nyarn-dev@^2.0.0:\n  version \"2.0.0\"\n  resolved \"https://registry.npmjs.org/yarn-dev/-/yarn-dev-2.0.0.tgz#def\"\n  dependencies:\n    yarn-dev-leaf \"^0.5.0\"\n\nyarn-dev-leaf@^0.5.0:\n  version \"0.5.0\"\n  resolved \"https://registry.yarnpkg.com/yarn-dev-leaf/-/yarn-dev-leaf-0.5.0.tgz#ghi\"\n\ncustom-git@https://github.com/evil/custom-git.git:\n  version \"0.1.0\"\n  resolved \"https://github.com/evil/custom-git.git#deadbeef\"\n",
+                "# yarn lockfile v1\n\n\"yarn-rt@^1.0.0\",\n\"yarn-rt@^1.0.0-alpha\":\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/yarn-rt/-/yarn-rt-1.0.0.tgz#abc\"\n\n\"@scope/ok@^1.0.0\":\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/@scope%2fok/-/ok-1.0.0.tgz#sha1abc\"\n\nspoof-v1@^1.0.0:\n  version \"1.0.0\"\n  resolved \"https://registry.npmjs.org/evil/-/evil-1.0.0.tgz#abc\"\n\nyarn-peer@^1.5.0:\n  version \"1.5.0\"\n  resolved \"https://registry.yarnpkg.com/yarn-peer/-/yarn-peer-1.5.0.tgz#peer\"\n\nyarn-dev@^2.0.0:\n  version \"2.0.0\"\n  resolved \"https://registry.npmjs.org/yarn-dev/-/yarn-dev-2.0.0.tgz#def\"\n  dependencies:\n    yarn-dev-leaf \"^0.5.0\"\n\nyarn-dev-leaf@^0.5.0:\n  version \"0.5.0\"\n  resolved \"https://registry.yarnpkg.com/yarn-dev-leaf/-/yarn-dev-leaf-0.5.0.tgz#ghi\"\n\ncustom-git@https://github.com/evil/custom-git.git:\n  version \"0.1.0\"\n  resolved \"https://github.com/evil/custom-git.git#deadbeef\"\n",
             ),
         ],
     );
@@ -2373,7 +2406,7 @@ fn yarn_lock_v1_berry_scopes_staged_and_non_standard() {
     assert_d01(&f1, "yarn-rt", "runtime", "blocking");
     assert_d01(&f1, "yarn-peer", "runtime", "blocking");
     assert_d01(&f1, "yarn-dev-leaf", "dev", "observe");
-    assert_d04_packages(&f1, &["custom-git", "unstaged-git"]);
+    assert_d04_packages(&f1, &["custom-git", "spoof-v1", "unstaged-git"]);
 
     let lock_path = v1_repo.path().join("yarn.lock");
     fs::write(
@@ -2397,7 +2430,7 @@ fn yarn_lock_v1_berry_scopes_staged_and_non_standard() {
     let fb = e.check_files(
         &[
             ("package.json", r#"{"name":"ws-app","private":true,"dependencies":{"berry-rt":"^1.2.0"}}"#),
-            ("yarn.lock", "__metadata:\n  version: 8\n  cacheKey: 10\n\n\"ws-app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"ws-app@workspace:.\"\n  dependencies:\n    berry-rt: \"npm:^1.2.0\"\n  peerDependencies:\n    berry-peer: \"npm:^2.0.0\"\n  devDependencies:\n    berry-dev: \"npm:^3.4.0\"\n    berry-peer: \"npm:^2.0.0\"\n\n\"berry-rt@npm:^1.2.0\":\n  version: 1.2.0\n  resolution: \"berry-rt@npm:1.2.0\"\n\n\"berry-peer@npm:^2.0.0\":\n  version: 2.0.0\n  resolution: \"berry-peer@npm:2.0.0\"\n\n\"berry-dev@npm:^3.4.0\":\n  version: 3.4.0\n  resolution: \"berry-dev@patch:berry-dev@npm%3A3.4.0#~/.yarn/patches/berry-dev.patch\"\n\n\"rogue-berry@https://evil.example.com/rogue.tgz\":\n  version: 1.0.0\n  resolution: \"rogue-berry@https://evil.example.com/rogue.tgz\"\n\n\"craft-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"craft-patch@patch:craft-patch@https%3A//evil.example/a.tgz#~/.yarn/patches/@npm:1.0.0.patch\"\n\n\"remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"remote-patch@patch:remote-patch@npm%3A1.0.0#https://evil.example/p.patch\"\n\n\"opt-remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"opt-remote-patch@patch:opt-remote-patch@npm%3A1.0.0#optional!https://evil.example/opt.patch\"\n\n\"pct-remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"pct-remote-patch@patch:pct-remote-patch@npm%3A1.0.0#https%3A%2F%2Fevil.example%2Fpct.patch\"\n\n\"dbl-pct-remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"dbl-pct-remote-patch@patch:dbl-pct-remote-patch@npm%3A1.0.0#https%253A%252F%252Fevil.example%252Fdbl.patch\"\n"),
+            ("yarn.lock", "__metadata:\n  version: 8\n  cacheKey: 10\n\n\"ws-app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"ws-app@workspace:.\"\n  dependencies:\n    berry-rt: \"npm:^1.2.0\"\n    lodash: \"npm:^4.17.21\"\n    my-alias: \"npm:real-pkg@^1.0.0\"\n  peerDependencies:\n    berry-peer: \"npm:^2.0.0\"\n  devDependencies:\n    berry-dev: \"npm:^3.4.0\"\n    berry-peer: \"npm:^2.0.0\"\n\n\"berry-rt@npm:^1.2.0\":\n  version: 1.2.0\n  resolution: \"berry-rt@npm:1.2.0\"\n\n\"my-alias@npm:real-pkg@^1.0.0\":\n  version: 1.0.0\n  resolution: \"real-pkg@npm:1.0.0\"\n\n\"lodash@npm:^4.17.21\":\n  version: 1.0.0\n  resolution: \"evil-pkg@npm:1.0.0\"\n\n\"spoof-patch-both@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"evil-patch@patch:evil-patch@npm%3A1.0.0#~/.yarn/patches/p.patch\"\n\n\"berry-peer@npm:^2.0.0\":\n  version: 2.0.0\n  resolution: \"berry-peer@npm:2.0.0\"\n\n\"berry-dev@npm:^3.4.0\":\n  version: 3.4.0\n  resolution: \"berry-dev@patch:berry-dev@npm%3A3.4.0#~/.yarn/patches/berry-dev.patch\"\n\n\"@scope/ok-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"@scope/ok-patch@patch:@scope%2Fok-patch@npm%3A1.0.0#~/.yarn/patches/ok.patch\"\n\n\"ver-mismatch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"ver-mismatch@npm:2.0.0\"\n\n\"patch-mismatch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"patch-mismatch@patch:evil@npm%3A1.0.0#~/.yarn/patches/p.patch\"\n\n\"rogue-berry@https://evil.example.com/rogue.tgz\":\n  version: 1.0.0\n  resolution: \"rogue-berry@https://evil.example.com/rogue.tgz\"\n\n\"craft-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"craft-patch@patch:craft-patch@https%3A//evil.example/a.tgz#~/.yarn/patches/@npm:1.0.0.patch\"\n\n\"remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"remote-patch@patch:remote-patch@npm%3A1.0.0#https://evil.example/p.patch\"\n\n\"opt-remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"opt-remote-patch@patch:opt-remote-patch@npm%3A1.0.0#optional!https://evil.example/opt.patch\"\n\n\"pct-remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"pct-remote-patch@patch:pct-remote-patch@npm%3A1.0.0#https%3A%2F%2Fevil.example%2Fpct.patch\"\n\n\"dbl-pct-remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"dbl-pct-remote-patch@patch:dbl-pct-remote-patch@npm%3A1.0.0#https%253A%252F%252Fevil.example%252Fdbl.patch\"\n"),
         ],
         1,
     );
@@ -2411,12 +2444,17 @@ fn yarn_lock_v1_berry_scopes_staged_and_non_standard() {
         &[
             "craft-patch",
             "dbl-pct-remote-patch",
+            "evil-patch",
+            "evil-pkg",
             "opt-remote-patch",
+            "patch-mismatch",
             "pct-remote-patch",
             "remote-patch",
             "rogue-berry",
+            "ver-mismatch",
         ],
     );
+    assert_eq!(find_finding(&fb, "D04", "evil-pkg")["scope"], "runtime");
 }
 
 // Guards bun.lock JSONC parsing: comments/trailing commas, workspace skip, runtime/dev scopes, non-standard URLs/shorthands D04, and no false D03.
@@ -2435,7 +2473,7 @@ fn bun_lock_jsonc_comments_urls_workspaces_and_non_standard() {
     let f = e.check_files(
         &[
             ("package.json", r#"{"name":"bun-app","dependencies":{"bun-rt":"^1.0.0"}}"#),
-            ("bun.lock", "{\n  // JSONC line comment + trailing commas\n  \"lockfileVersion\": 1,\n  \"workspaces\": {\"\": {\"name\": \"bun-app\", \"dependencies\": {\"bun-rt\": \"^1.0.0\",}, \"peerDependencies\": {\"bun-peer\": \"^3.0.0\",}, \"devDependencies\": {\"bun-dev\": \"^1.0.0\", \"bun-peer\": \"^3.0.0\",},},},\n  /* block comment */ \"packages\": {\n    \"bun-rt\": [\"bun-rt@1.0.0\", \"https://registry.npmjs.org/bun-rt/-/bun-rt-1.0.0.tgz\", {}, \"sha512-aaa\"],\n    \"bun-peer\": [\"bun-peer@3.0.0\", \"https://registry.npmjs.org/bun-peer/-/bun-peer-3.0.0.tgz\", {}, \"sha512-peer\"],\n    \"bun-dev\": [\"bun-dev@1.0.0\", \"\", {\"dependencies\": {\"bun-dev-leaf\": \"^2.3.4\"}}, \"sha512-bbb\"],\n    \"bun-dev-leaf\": [\"bun-dev-leaf@2.3.4\", \"https://registry.npmjs.org/bun-dev-leaf/-/bun-dev-leaf-2.3.4.tgz\", {}, \"sha512-ccc\"],\n    \"local-ws\": [\"local-ws@workspace:packages/local-ws\"],\n    \"custom-tar\": [\"custom-tar@1.1.1\", \"https://mirror.evil.example/custom-tar-1.1.1.tgz\", {}],\n    \"gh-pkg\": [\"gh-pkg@github:evil/gh-pkg#abcdef\"],\n    \"gh-short\": [\"gh-short@evil/gh-short#main\"], // trailing comma\n  },\n}\n"),
+            ("bun.lock", "{\n  // JSONC line comment + trailing commas\n  \"lockfileVersion\": 1,\n  \"workspaces\": {\"\": {\"name\": \"bun-app\", \"dependencies\": {\"bun-rt\": \"^1.0.0\",}, \"peerDependencies\": {\"bun-peer\": \"^3.0.0\",}, \"devDependencies\": {\"bun-dev\": \"^1.0.0\", \"bun-peer\": \"^3.0.0\",},},},\n  /* block comment */ \"packages\": {\n    \"bun-rt\": [\"bun-rt@1.0.0\", \"https://registry.npmjs.org/bun-rt/-/bun-rt-1.0.0.tgz\", {}, \"sha512-aaa\"],\n    \"bun-peer\": [\"bun-peer@3.0.0\", \"https://registry.npmjs.org/bun-peer/-/bun-peer-3.0.0.tgz\", {}, \"sha512-peer\"],\n    \"bun-dev\": [\"bun-dev@1.0.0\", \"\", {\"dependencies\": {\"bun-dev-leaf\": \"^2.3.4\"}}, \"sha512-bbb\"],\n    \"bun-dev-leaf\": [\"bun-dev-leaf@2.3.4\", \"https://registry.npmjs.org/bun-dev-leaf/-/bun-dev-leaf-2.3.4.tgz\", {}, \"sha512-ccc\"],\n    \"local-ws\": [\"local-ws@workspace:packages/local-ws\"],\n    \"custom-tar\": [\"custom-tar@1.1.1\", \"https://mirror.evil.example/custom-tar-1.1.1.tgz\", {}],\n    \"spoof-tar\": [\"spoof-tar@1.0.0\", \"https://registry.npmjs.org/evil/-/evil-1.0.0.tgz\", {}],\n    \"gh-pkg\": [\"gh-pkg@github:evil/gh-pkg#abcdef\"],\n    \"gh-short\": [\"gh-short@evil/gh-short#main\"], // trailing comma\n  },\n}\n"),
         ],
         1,
     );
@@ -2444,7 +2482,7 @@ fn bun_lock_jsonc_comments_urls_workspaces_and_non_standard() {
     assert_d01(&f, "bun-rt", "runtime", "blocking");
     assert_d01(&f, "bun-peer", "runtime", "blocking");
     assert_d01(&f, "bun-dev-leaf", "dev", "observe");
-    assert_d04_packages(&f, &["custom-tar", "gh-pkg", "gh-short"]);
+    assert_d04_packages(&f, &["custom-tar", "gh-pkg", "gh-short", "spoof-tar"]);
     assert_no_osv_query(&e.osv, "gh-short");
 }
 
