@@ -52,7 +52,6 @@ fn parse_go_mod(
     let mut has_module_directive = false;
     let mut has_invalid = false;
     let mut module_name = path.to_string();
-    let mut require_count = 0usize;
     let mut mod_deps: Vec<Dependency> = Vec::new();
     let mut mod_replaces: Vec<GoReplace> = Vec::new();
     let mut mod_findings: Vec<LocalFinding> = Vec::new();
@@ -65,9 +64,7 @@ fn parse_go_mod(
 
         let mut dispatch = |kind: Block, entry: &str| match kind {
             Block::Require => {
-                if parse_require_entry(entry, path, &mut mod_deps) {
-                    require_count += 1;
-                } else {
+                if !parse_require_entry(entry, path, &mut mod_deps) {
                     has_invalid = true;
                 }
             }
@@ -164,29 +161,38 @@ fn parse_go_mod(
         return None;
     }
 
-    if emit_output {
-        let mut applied = vec![false; mod_replaces.len()];
-        for dep in &mut mod_deps {
-            let idx = mod_replaces
-                .iter()
-                .position(|r| r.old_mod == dep.name && r.old_ver == dep.version)
-                .or_else(|| {
-                    mod_replaces
-                        .iter()
-                        .position(|r| r.old_mod == dep.name && r.old_ver.is_none())
-                });
-            if let Some(i) = idx {
-                dep.name = mod_replaces[i].new_mod.clone();
-                dep.version = Some(mod_replaces[i].new_ver.clone());
-                applied[i] = true;
+    let mut applied = vec![false; mod_replaces.len()];
+    mod_deps.retain_mut(|dep| {
+        let idx = mod_replaces
+            .iter()
+            .position(|r| r.old_mod == dep.name && r.old_ver == dep.version)
+            .or_else(|| {
+                mod_replaces
+                    .iter()
+                    .position(|r| r.old_mod == dep.name && r.old_ver.is_none())
+            });
+        let Some(i) = idx else {
+            return true;
+        };
+        applied[i] = true;
+        match &mod_replaces[i].target {
+            GoReplaceTarget::Local => false,
+            GoReplaceTarget::Remote { new_mod, new_ver } => {
+                dep.name = new_mod.clone();
+                dep.version = Some(new_ver.clone());
+                true
             }
         }
+    });
+    let external_require_count = mod_deps.len();
+
+    if emit_output {
         for (rep, was_applied) in mod_replaces.into_iter().zip(applied) {
-            if !was_applied {
+            if !was_applied && let GoReplaceTarget::Remote { new_mod, new_ver } = rep.target {
                 mod_deps.push(Dependency {
                     ecosystem: Ecosystem::Go,
-                    name: rep.new_mod,
-                    version: Some(rep.new_ver),
+                    name: new_mod,
+                    version: Some(new_ver),
                     commit: None,
                     scope: Scope::Runtime,
                     manifest_path: path.to_string(),
@@ -196,7 +202,7 @@ fn parse_go_mod(
         out.deps.extend(mod_deps);
         out.local_findings.extend(mod_findings);
 
-        if require_count > 0 && !has_sibling_file(path, "go.sum", files, tracked_paths) {
+        if external_require_count > 0 && !has_sibling_file(path, "go.sum", files, tracked_paths) {
             push_unlocked_d03(
                 out,
                 Ecosystem::Go,
@@ -207,7 +213,7 @@ fn parse_go_mod(
         }
     }
 
-    Some(require_count)
+    Some(external_require_count)
 }
 
 fn validate_go_sum(
@@ -263,11 +269,15 @@ fn strip_single_line_parens(s: &str) -> Option<&str> {
     Some(inner.trim())
 }
 
+enum GoReplaceTarget {
+    Remote { new_mod: String, new_ver: String },
+    Local,
+}
+
 struct GoReplace {
     old_mod: String,
     old_ver: Option<String>,
-    new_mod: String,
-    new_ver: String,
+    target: GoReplaceTarget,
 }
 
 fn unquote_go_token(tok: &str) -> Option<&str> {
@@ -338,7 +348,15 @@ fn parse_replace_entry(
     let old_mod = lhs[0];
     let old_ver = lhs.get(1).copied();
     if rhs.len() == 1 {
-        return is_local_go_replace_path(rhs[0]);
+        if !is_local_go_replace_path(rhs[0]) {
+            return false;
+        }
+        replaces.push(GoReplace {
+            old_mod: old_mod.to_string(),
+            old_ver: old_ver.map(String::from),
+            target: GoReplaceTarget::Local,
+        });
+        return true;
     }
     let (new_mod, new_ver) = (rhs[0], rhs[1]);
     if is_local_go_replace_path(new_mod) {
@@ -362,8 +380,10 @@ fn parse_replace_entry(
     replaces.push(GoReplace {
         old_mod: old_mod.to_string(),
         old_ver: old_ver.map(String::from),
-        new_mod: new_mod.to_string(),
-        new_ver: new_ver.to_string(),
+        target: GoReplaceTarget::Remote {
+            new_mod: new_mod.to_string(),
+            new_ver: new_ver.to_string(),
+        },
     });
     true
 }

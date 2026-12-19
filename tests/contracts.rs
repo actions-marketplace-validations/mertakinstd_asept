@@ -1066,11 +1066,69 @@ fn go_surface_mod_require_missing_sum_and_url_replace() {
     );
     assert!(!pf.iter().any(|x| x["advisory"] == "GO-2026-9902"));
 
-    // Local filesystem replaces (./local, .., .) -> clean.
-    e.check_clean_files(&[
-        ("go.mod", "module example.com/loc\nrequire example.com/localmod v0.0.0\nreplace (\n\texample.com/localmod => ./local\n\texample.com/parent => ..\n\texample.com/self => .\n)\n"),
-        ("go.sum", "example.com/localmod v0.0.0 h1:abc=\n"),
-    ]);
+    // Local filesystem replaces (./local, .., .) -> clean without go.sum and zero OSV queries.
+    let local_mod = "module example.com/loc\nrequire example.com/localmod v0.0.0\nreplace (\n\texample.com/localmod => ./local\n\texample.com/parent => ..\n\texample.com/self => .\n)\n";
+    e.osv.clear_requests();
+    e.check_clean_files(&[("go.mod", local_mod)]);
+    assert!(
+        e.osv.requests().is_empty(),
+        "all-local-replaced go.mod must make 0 OSV requests, got: {:?}",
+        e.osv.requests()
+    );
+
+    // All-local-replaced go.mod with 0-byte go.sum -> clean on full check and --staged go.sum.
+    let local_sum = make_repo("go-local-sum", &[("go.mod", local_mod)]);
+    write_repo_file(local_sum.path(), "go.sum", "");
+    git(local_sum.path(), &["add", "go.sum"]);
+    assert!(e.check(local_sum.path(), 0).is_empty());
+    assert!(e.staged(local_sum.path(), true, 0).is_empty());
+
+    // Versioned local replace mismatch does NOT suppress require of another version.
+    e.vulns(
+        "Go",
+        &[("example.com/verloc", "v2.0.0", "GO-2026-9904", "HIGH")],
+    );
+    let vf = e.check_files(
+        &[
+            (
+                "go.mod",
+                "module example.com/vm\nrequire example.com/verloc v2.0.0\nreplace example.com/verloc v1.0.0 => ./local\n",
+            ),
+            ("go.sum", "example.com/verloc v2.0.0 h1:abc=\n"),
+        ],
+        1,
+    );
+    assert_d01(&vf, "example.com/verloc", "runtime", "blocking");
+    assert_no_rule(&vf, "D03");
+
+    // Versioned remote replace beats versionless local replace -> emits D04 + OSV D01 on remote target.
+    e.vulns(
+        "Go",
+        &[("example.com/fork", "v1.0.1", "GO-2026-9905", "HIGH")],
+    );
+    let prec = e.check_files(
+        &[
+            (
+                "go.mod",
+                "module example.com/prec\nrequire example.com/foo v1.0.0\nreplace (\n\texample.com/foo => ./local\n\texample.com/foo v1.0.0 => example.com/fork v1.0.1\n)\n",
+            ),
+            ("go.sum", "example.com/fork v1.0.1 h1:abc=\n"),
+        ],
+        1,
+    );
+    assert_d04(&prec, "example.com/foo");
+    assert_d01(&prec, "example.com/fork", "runtime", "blocking");
+    assert_no_rule(&prec, "D03");
+
+    // Mixed local + external require without go.sum -> emits D03 unlocked-manifest and skips local module in OSV.
+    e.osv.clear_requests();
+    let mf = e.check_file(
+        "go.mod",
+        "module example.com/mix\nrequire (\n\texample.com/localonly v0.0.0\n\texample.com/extmod v1.0.0\n)\nreplace example.com/localonly => ./local\n",
+        1,
+    );
+    assert_d03(&mf, "unlocked-manifest");
+    assert_no_osv_query(&e.osv, "example.com/localonly");
 }
 
 // Guards GitHub Actions parsing: D04 unpinned tag/docker, 40-hex SHA OSV commit query, local ./ skip, run:| block scalars, ${{ }} expressions, and duplicate uses: dedup.
