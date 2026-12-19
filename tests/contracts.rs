@@ -3075,7 +3075,8 @@ fn discovery_deleted_lockfile_and_symlink_fail_closed() {
     e.staged_d03(staged_go.path(), "unparseable-lockfile", "go.sum");
 
     // 6. Non-UTF-8 surface path tracked/staged in Git must emit D03 [unparseable-lockfile].
-    #[cfg(unix)]
+    // macOS APFS rejects non-UTF-8 directory entries at the kernel layer (EILSEQ).
+    #[cfg(target_os = "linux")]
     {
         use std::ffi::OsStr;
         use std::os::unix::ffi::OsStrExt;
