@@ -7,11 +7,15 @@ use std::env;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_OSV_URL: &str = "https://api.osv.dev";
 const BATCH_CHUNK_SIZE: usize = 1000;
+const MAX_DETAIL_CONCURRENCY: usize = 4;
+const DETAIL_THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RETRY_ATTEMPTS: usize = 3;
 const MAX_QUERYBATCH_PAGES: usize = 100;
 
@@ -149,6 +153,7 @@ impl OsvClient {
         );
         let agent = ureq::Agent::config_builder()
             .http_status_as_error(false)
+            .max_idle_connections_per_host(MAX_DETAIL_CONCURRENCY)
             .timeout_global(Some(Duration::from_secs(15)))
             .build()
             .new_agent();
@@ -410,24 +415,79 @@ fn parse_querybatch_result(
     Ok((vrefs, next_token))
 }
 
+fn fetch_one_detail(client: &OsvClient, id: &str) -> Result<(String, AdvisoryDetail), FetchError> {
+    let url = format!("{}/v1/vulns/{id}", client.base_url);
+    let resp_text = http_with_retry(client.retry_base_ms, &url, || {
+        client
+            .agent
+            .get(&url)
+            .header("User-Agent", &client.user_agent)
+            .call()
+    })?;
+    let raw: Value = serde_json::from_str(&resp_text)
+        .map_err(|e| FetchError::Transport(format!("parse vuln {id}: {e}")))?;
+    Ok((id.to_string(), parse_advisory_detail(id, &raw)))
+}
+
 fn fetch_missing_details(
     client: &OsvClient,
     ids: &[String],
 ) -> Result<Vec<(String, AdvisoryDetail)>, FetchError> {
-    let mut fetched = Vec::with_capacity(ids.len());
-    for id in ids {
-        let url = format!("{}/v1/vulns/{id}", client.base_url);
-        let resp_text = http_with_retry(client.retry_base_ms, &url, || {
-            client
-                .agent
-                .get(&url)
-                .header("User-Agent", &client.user_agent)
-                .call()
-        })?;
-        let raw: Value = serde_json::from_str(&resp_text)
-            .map_err(|e| FetchError::Transport(format!("parse vuln {id}: {e}")))?;
-        fetched.push((id.clone(), parse_advisory_detail(id, &raw)));
+    match ids {
+        [] => return Ok(Vec::new()),
+        [only] => return Ok(vec![fetch_one_detail(client, only)?]),
+        _ => {}
     }
+
+    let extra_workers = ids.len().min(MAX_DETAIL_CONCURRENCY).saturating_sub(1);
+    let next_idx = AtomicUsize::new(0);
+    let results: Mutex<Vec<Result<(String, AdvisoryDetail), FetchError>>> =
+        Mutex::new(Vec::with_capacity(ids.len()));
+
+    let run_worker = || loop {
+        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+        if idx >= ids.len() {
+            break;
+        }
+        let item = fetch_one_detail(client, &ids[idx]);
+        let failed = item.is_err();
+        results.lock().unwrap_or_else(|e| e.into_inner()).push(item);
+        if failed {
+            next_idx.store(ids.len(), Ordering::Relaxed);
+            break;
+        }
+    };
+
+    thread::scope(|scope| {
+        for _ in 0..extra_workers {
+            if thread::Builder::new()
+                .stack_size(DETAIL_THREAD_STACK_BYTES)
+                .spawn_scoped(scope, run_worker)
+                .is_err()
+            {
+                break;
+            }
+        }
+        run_worker();
+    });
+
+    let mut fetched = Vec::with_capacity(ids.len());
+    let mut first_err: Option<FetchError> = None;
+    for res in results.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        match res {
+            Ok(pair) => fetched.push(pair),
+            Err(err) => match (&first_err, &err) {
+                (None, _) | (Some(FetchError::Transport(_)), FetchError::Protocol(_)) => {
+                    first_err = Some(err);
+                }
+                _ => {}
+            },
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    fetched.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(fetched)
 }
 
