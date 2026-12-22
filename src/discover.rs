@@ -20,18 +20,16 @@ const IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv"];
 const FLEET_IGNORED_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv", ".worktrees"];
 const MAX_SURFACE_FILE_BYTES: usize = 64 * 1024 * 1024;
 
+const JS_LOCKFILE_NAMES: &[&str] = &[
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "bun.lock",
+];
+
 const LOCK_TO_MANIFESTS: &[(&[&str], &[&str], bool)] = &[
     (&["Cargo.lock"], &["Cargo.toml"], true),
-    (
-        &[
-            "package-lock.json",
-            "pnpm-lock.yaml",
-            "yarn.lock",
-            "bun.lock",
-        ],
-        &["package.json"],
-        true,
-    ),
+    (JS_LOCKFILE_NAMES, &["package.json"], true),
     (&["uv.lock", "poetry.lock"], &["pyproject.toml"], true),
     (&["Pipfile.lock"], &["Pipfile"], false),
     (&["go.sum"], &["go.mod"], false),
@@ -61,25 +59,24 @@ fn is_surface_path(rel_path: &str) -> bool {
     let Some(name) = file_name(rel_path) else {
         return false;
     };
-    if matches!(
-        name,
-        "Cargo.toml"
-            | "Cargo.lock"
-            | "package.json"
-            | "package-lock.json"
-            | "pnpm-lock.yaml"
-            | "yarn.lock"
-            | "bun.lock"
-            | "uv.lock"
-            | "poetry.lock"
-            | "Pipfile.lock"
-            | "Pipfile"
-            | "pyproject.toml"
-            | "go.mod"
-            | "go.sum"
-            | "action.yml"
-            | "action.yaml"
-    ) || (name.starts_with("requirements") && name.ends_with(".txt"))
+    if JS_LOCKFILE_NAMES.contains(&name)
+        || matches!(
+            name,
+            "Cargo.toml"
+                | "Cargo.lock"
+                | "package.json"
+                | "uv.lock"
+                | "poetry.lock"
+                | "Pipfile.lock"
+                | "Pipfile"
+                | "pyproject.toml"
+                | "go.mod"
+                | "go.sum"
+                | "go.work"
+                | "action.yml"
+                | "action.yaml"
+        )
+        || (name.starts_with("requirements") && name.ends_with(".txt"))
     {
         return true;
     }
@@ -395,15 +392,7 @@ fn load_staged_companion_manifests(
 ) {
     let pairs: &[(&[&str], &str)] = &[
         (&["Cargo.lock"], "Cargo.toml"),
-        (
-            &[
-                "package-lock.json",
-                "pnpm-lock.yaml",
-                "yarn.lock",
-                "bun.lock",
-            ],
-            "package.json",
-        ),
+        (JS_LOCKFILE_NAMES, "package.json"),
         (&["go.sum"], "go.mod"),
     ];
     for &(lock_names, manifest_name) in pairs {
@@ -438,30 +427,50 @@ fn load_staged_companion_manifests(
             }
         }
     }
+    let load_matching_tracked =
+        |pred: &dyn Fn(&str) -> bool,
+         files: &mut BTreeMap<String, String>,
+         scope_only_paths: &mut HashSet<String>| {
+            let candidates: Vec<String> = tracked_paths
+                .iter()
+                .filter(|p| {
+                    !files.contains_key(*p)
+                        && !staged_non_regular.contains(*p)
+                        && !has_ignored_component(p)
+                        && !ignore.is_match(p)
+                        && pred(p)
+                })
+                .cloned()
+                .collect();
+            for rel in candidates {
+                if let Ok(raw) = git_show_staged_bytes(repo_root, &rel)
+                    && let Ok(content) = decode_surface_bytes(raw)
+                {
+                    scope_only_paths.insert(rel.clone());
+                    files.insert(rel, content);
+                }
+            }
+        };
+
     if files
         .keys()
         .any(|p| file_name(p).is_some_and(|n| n.starts_with("requirements") && n.ends_with(".txt")))
     {
-        let candidates: Vec<String> = tracked_paths
-            .iter()
-            .filter(|p| {
-                !files.contains_key(*p)
-                    && !staged_non_regular.contains(*p)
-                    && !has_ignored_component(p)
-                    && !ignore.is_match(p)
-                    && file_name(p)
-                        .is_some_and(|n| n.starts_with("requirements") && n.ends_with(".txt"))
-            })
-            .cloned()
-            .collect();
-        for manifest_rel in candidates {
-            if let Ok(raw) = git_show_staged_bytes(repo_root, &manifest_rel)
-                && let Ok(content) = decode_surface_bytes(raw)
-            {
-                scope_only_paths.insert(manifest_rel.clone());
-                files.insert(manifest_rel, content);
-            }
-        }
+        load_matching_tracked(
+            &|p| file_name(p).is_some_and(|n| n.starts_with("requirements") && n.ends_with(".txt")),
+            files,
+            scope_only_paths,
+        );
+    }
+    if files
+        .keys()
+        .any(|p| matches!(file_name(p), Some("go.mod" | "go.sum")))
+    {
+        load_matching_tracked(
+            &|p| file_name(p) == Some("go.work"),
+            files,
+            scope_only_paths,
+        );
     }
 }
 

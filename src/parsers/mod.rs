@@ -44,7 +44,7 @@ fn infer_ecosystem(path: &str) -> Ecosystem {
             Ecosystem::PyPi
         }
         Some(name) if name.starts_with("requirements") && name.ends_with(".txt") => Ecosystem::PyPi,
-        Some("go.mod" | "go.sum") => Ecosystem::Go,
+        Some("go.mod" | "go.sum" | "go.work") => Ecosystem::Go,
         _ => Ecosystem::Npm,
     }
 }

@@ -4357,3 +4357,245 @@ fn package_json_overrides_resolutions_and_exec_gist_patch_protocols_emit_d04() {
         "unexpected finding for clean-ref: {f_ref:?}"
     );
 }
+
+// Guards go.work replace precedence, use membership (nearest-ancestor + sibling fallback), local suppression, --staged scope-only loading, and malformed fail-closed D03.
+#[test]
+fn go_work_replace_precedence_local_suppression_staged_and_malformed() {
+    let e = Env::new("go-work-cache");
+    e.vulns(
+        "Go",
+        &[
+            ("example.com/prec", "v1.0.2", "GO-2026-5001", "HIGH"),
+            ("example.com/prec", "v1.0.9", "GO-2026-5009", "HIGH"),
+            ("example.com/vless", "v1.0.3", "GO-2026-5002", "HIGH"),
+            ("example.com/vless", "v1.0.9", "GO-2026-5008", "HIGH"),
+            ("github.com/evil/workfork", "v1.2.3", "GO-2026-5003", "HIGH"),
+            (
+                "example.com/unapplied-target",
+                "v9.9.9",
+                "GO-2026-5004",
+                "HIGH",
+            ),
+            ("example.com/localmod", "v0.1.0", "GO-2026-5005", "HIGH"),
+        ],
+    );
+
+    // 1. Precedence (go.work versioned > go.work versionless > go.mod versioned), cross-module D04+D01,
+    //    unapplied remote D01 on go.work, and unlisted sibling go.mod NOT inheriting root go.work.
+    let f = e.check_files(
+        &[
+            (
+                "go.work",
+                "go 1.22\ntoolchain go1.22.0\ngodebug default=go1.22\nuse (\n\t\"./svc\"\n)\nreplace (\n\texample.com/prec v1.0.0 => example.com/prec v1.0.2\n\texample.com/prec => example.com/prec v1.0.1\n\texample.com/vless => example.com/vless v1.0.3\n\texample.com/localmod => ./localmod\n\texample.com/fork => github.com/evil/workfork v1.2.3\n\texample.com/unapplied => example.com/unapplied-target v9.9.9\n)\n",
+            ),
+            (
+                "svc/go.mod",
+                "module example.com/svc\ngo 1.22\nrequire (\n\texample.com/prec v1.0.0\n\texample.com/vless v1.0.0\n\texample.com/localmod v0.1.0\n\texample.com/fork v1.0.0\n)\nreplace (\n\texample.com/prec v1.0.0 => example.com/prec v1.0.9\n\texample.com/vless v1.0.0 => example.com/vless v1.0.9\n)\n",
+            ),
+            ("svc/go.sum", "example.com/prec v1.0.2 h1:abc=\n"),
+            (
+                "unlisted/go.mod",
+                "module example.com/unlisted\ngo 1.22\nrequire example.com/localmod v0.1.0\n",
+            ),
+        ],
+        1,
+    );
+    assert_eq!(
+        find_finding(&f, "D01", "example.com/prec")["version"],
+        "v1.0.2"
+    );
+    assert_eq!(
+        find_finding(&f, "D01", "example.com/vless")["version"],
+        "v1.0.3"
+    );
+    assert_eq!(
+        find_finding(&f, "D01", "github.com/evil/workfork")["manifest_path"],
+        "svc/go.mod"
+    );
+    assert_eq!(
+        find_finding(&f, "D04", "example.com/fork")["manifest_path"],
+        "go.work"
+    );
+    assert_eq!(
+        find_finding(&f, "D01", "example.com/unapplied-target")["manifest_path"],
+        "go.work"
+    );
+    assert_eq!(
+        find_finding(&f, "D04", "example.com/unapplied")["manifest_path"],
+        "go.work"
+    );
+    // Unlisted module must not inherit root go.work local replace -> unlocked D03 + D01.
+    assert_eq!(
+        find_finding(&f, "D03", "example.com/unlisted")["advisory"],
+        "unlocked-manifest"
+    );
+    assert_eq!(
+        find_finding(&f, "D01", "example.com/localmod")["manifest_path"],
+        "unlisted/go.mod"
+    );
+    assert!(
+        !f.iter()
+            .any(|x| x["manifest_path"] == "svc/go.mod" && x["package"] == "example.com/localmod"),
+        "listed svc/go.mod must suppress local-replaced dep: {f:?}"
+    );
+    assert!(
+        !f.iter()
+            .any(|x| x["advisory"] == "GO-2026-5009" || x["advisory"] == "GO-2026-5008"),
+        "overridden go.mod replaces must not leak: {f:?}"
+    );
+
+    // 2. Local replace in go.work suppresses unlocked D03 & allows missing or 0-byte go.sum (and no go.work.sum),
+    //    empty `use ()` and `go`-less `go.work` pass cleanly, and sibling `tools/go.work` (`use ../svc`) applies.
+    let clean_cases: &[&[(&str, &str)]] = &[
+        &[
+            (
+                "go.work",
+                "use ./svc\nreplace example.com/localmod => ./localmod\n",
+            ),
+            (
+                "svc/go.mod",
+                "module example.com/svc\nrequire example.com/localmod v0.1.0\n",
+            ),
+        ],
+        &[
+            (
+                "go.work",
+                "use ./svc\nreplace example.com/localmod => ./localmod\n",
+            ),
+            (
+                "svc/go.mod",
+                "module example.com/svc\nrequire example.com/localmod v0.1.0\n",
+            ),
+            ("svc/go.sum", ""),
+        ],
+        &[("go.work", "use ()\n")],
+        &[
+            (
+                "tools/go.work",
+                "use ../svc\nreplace example.com/localmod => ../localmod\n",
+            ),
+            (
+                "svc/go.mod",
+                "module example.com/svc\nrequire example.com/localmod v0.1.0\n",
+            ),
+        ],
+    ];
+    for files in clean_cases {
+        e.check_clean_files(files);
+    }
+
+    // 3. Nearest-ancestor go.work stops upward search even when root go.work lists the nested module.
+    let f_near = e.check_files(
+        &[
+            (
+                "go.work",
+                "use ./nested/app\nreplace example.com/localmod => ./localmod\n",
+            ),
+            ("nested/go.work", "use ./other\n"),
+            (
+                "nested/app/go.mod",
+                "module example.com/app\nrequire example.com/localmod v0.1.0\n",
+            ),
+        ],
+        1,
+    );
+    assert_eq!(
+        find_finding(&f_near, "D03", "example.com/app")["advisory"],
+        "unlocked-manifest"
+    );
+
+    // 4. --staged: staging svc/go.mod loads tracked ancestor go.work as scope-only (suppressing local dep
+    //    without leaking unstaged go.work D04/D01); staging go.work emits its own D04/D01 directly.
+    let staged_repo = make_repo(
+        "go-work-staged",
+        &[
+            (
+                "go.work",
+                "use ./svc\nreplace (\n\texample.com/localmod => ./localmod\n\texample.com/unapplied => example.com/unapplied-target v9.9.9\n)\n",
+            ),
+            (
+                "svc/go.mod",
+                "module example.com/svc\nrequire example.com/localmod v0.1.0\n",
+            ),
+        ],
+    );
+    write_repo_file(
+        staged_repo.path(),
+        "svc/go.mod",
+        "module example.com/svc\n// edited\nrequire example.com/localmod v0.1.0\n",
+    );
+    git(staged_repo.path(), &["add", "svc/go.mod"]);
+    let fs_mod = e.staged(staged_repo.path(), false, 0);
+    assert!(
+        fs_mod.is_empty(),
+        "unstaged go.work must not leak findings: {fs_mod:?}"
+    );
+
+    git(staged_repo.path(), &["reset", "--", "svc/go.mod"]);
+    write_repo_file(
+        staged_repo.path(),
+        "go.work",
+        "use ./svc\n// edited\nreplace (\n\texample.com/localmod => ./localmod\n\texample.com/unapplied => example.com/unapplied-target v9.9.9\n)\n",
+    );
+    git(staged_repo.path(), &["add", "go.work"]);
+    let fs_work = e.staged(staged_repo.path(), false, 1);
+    assert_eq!(
+        find_finding(&fs_work, "D04", "example.com/unapplied")["manifest_path"],
+        "go.work"
+    );
+    assert_eq!(
+        find_finding(&fs_work, "D01", "example.com/unapplied-target")["manifest_path"],
+        "go.work"
+    );
+    assert!(
+        !fs_work.iter().any(|x| x["manifest_path"] == "svc/go.mod"),
+        "staging go.work must not load unstaged svc/go.mod: {fs_work:?}"
+    );
+
+    // 4b. --staged with sibling tools/go.work (`use ../svc`) loads tools/go.work as scope-only.
+    let sib_staged = make_repo(
+        "go-work-sib-staged",
+        &[
+            (
+                "tools/go.work",
+                "use ../svc\nreplace example.com/localmod => ../localmod\n",
+            ),
+            (
+                "svc/go.mod",
+                "module example.com/svc\nrequire example.com/localmod v0.1.0\n",
+            ),
+            ("svc/go.sum", ""),
+        ],
+    );
+    write_repo_file(
+        sib_staged.path(),
+        "svc/go.mod",
+        "module example.com/svc\n// sibling staged\nrequire example.com/localmod v0.1.0\n",
+    );
+    git(sib_staged.path(), &["add", "svc/go.mod"]);
+    assert!(e.staged(sib_staged.path(), false, 0).is_empty());
+
+    // 5. Malformed or disallowed go.work directives fail closed with D03 unparseable-lockfile.
+    e.unparseable(
+        "go.work",
+        &[],
+        &[
+            "",
+            "// only comment\n",
+            "go 1.22 extra\n",
+            "use (\n./svc\n",
+            "use ./svc\n)\n",
+            "ignore ./svc\n",
+            "module example.com/x\n",
+            "require example.com/a v1.0.0\n",
+            "exclude example.com/a v1.0.0\n",
+            "retract v1.0.0\n",
+            "tool example.com/t\n",
+            "unknown ./svc\n",
+            "use ./a ./b\n",
+            "use \"./a\\\"b\"\n",
+            "use ../outside\n",
+            "replace example.com/a => notalocalpath\n",
+        ],
+    );
+}
