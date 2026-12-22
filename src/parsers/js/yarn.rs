@@ -1,8 +1,9 @@
 use super::common::{
     JsDepMap, ParsedJsEntry, collect_package_json_scopes, emit_deduped_js_deps,
-    extract_npm_alias_name, has_unclosed_quote, is_concrete_semver_like, is_local_js_protocol,
-    is_non_standard_npm_spec, is_standard_yarn_tarball_url, parse_checked_yaml_kv,
-    propagate_scopes_by_name, record_js_entry, split_npm_name_and_spec, strip_quotes,
+    extract_npm_alias_name, has_unclosed_quote, is_allowed_berry_patch_ref,
+    is_concrete_semver_like, is_local_js_protocol, is_non_standard_npm_spec,
+    is_standard_yarn_tarball_url, parse_checked_yaml_kv, propagate_scopes_by_name, record_js_entry,
+    split_npm_name_and_spec, strip_quotes,
 };
 use crate::ir::{Ecosystem, Scope};
 use crate::parsers::common::{
@@ -396,58 +397,6 @@ fn is_local_yarn_entry(entry: &YarnEntry, is_berry: bool) -> bool {
         .resolved
         .as_deref()
         .is_some_and(|u| starts_with_ignore_ascii_case(u, "file:"))
-}
-
-fn percent_decode(input: &str) -> String {
-    let mut cur = input.to_string();
-    for _ in 0..4 {
-        let bytes = cur.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        let mut changed = false;
-        while i < bytes.len() {
-            if bytes[i] == b'%'
-                && i + 2 < bytes.len()
-                && let (Some(hi), Some(lo)) = (
-                    (bytes[i + 1] as char).to_digit(16),
-                    (bytes[i + 2] as char).to_digit(16),
-                )
-            {
-                out.push(((hi << 4) | lo) as u8);
-                i += 3;
-                changed = true;
-            } else {
-                out.push(bytes[i]);
-                i += 1;
-            }
-        }
-        if !changed {
-            break;
-        }
-        cur = String::from_utf8_lossy(&out).into_owned();
-    }
-    cur
-}
-
-fn is_allowed_berry_patch_ref(patch_ref: &str) -> bool {
-    let decoded = percent_decode(patch_ref);
-    let mut s = decoded.trim();
-    while let Some(rest) = strip_prefix_ignore_ascii_case(s, "optional!") {
-        s = rest.trim();
-    }
-    if s.is_empty()
-        || s.contains("://")
-        || s.starts_with("//")
-        || starts_with_ignore_ascii_case(s, "git+")
-    {
-        return false;
-    }
-    s.starts_with("~/")
-        || s.starts_with("./")
-        || s.starts_with("../")
-        || s.starts_with("builtin<")
-        || s.starts_with("~builtin<")
-        || !s.contains(':')
 }
 
 fn decode_berry_inner_locator(s: &str) -> String {

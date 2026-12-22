@@ -1,6 +1,7 @@
-use crate::ir::{Dependency, Ecosystem, LocalFinding, RuleId, Scope, Severity};
+use crate::ir::{Dependency, Ecosystem, Scope};
 use crate::parsers::common::{
-    ParsedSurface, starts_with_ignore_ascii_case, strip_prefix_ignore_ascii_case,
+    ParsedSurface, push_non_standard_d04, starts_with_ignore_ascii_case,
+    strip_prefix_ignore_ascii_case,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -30,6 +31,12 @@ pub(super) struct ParsedJsEntry {
     pub non_std_source: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+pub(super) struct PnpmPkgConfig {
+    #[serde(default)]
+    pub overrides: Option<serde_json::Value>,
+}
+
 #[derive(Debug, Deserialize)]
 pub(super) struct PackageJson {
     pub name: Option<String>,
@@ -41,6 +48,12 @@ pub(super) struct PackageJson {
     pub peer_dependencies: HashMap<String, String>,
     #[serde(default, rename = "devDependencies")]
     pub dev_dependencies: HashMap<String, String>,
+    #[serde(default)]
+    pub overrides: Option<serde_json::Value>,
+    #[serde(default)]
+    pub resolutions: Option<serde_json::Value>,
+    #[serde(default)]
+    pub pnpm: Option<PnpmPkgConfig>,
 }
 
 fn norm_parent_dir(path: &str) -> String {
@@ -119,23 +132,27 @@ pub(super) fn collect_package_json_scopes(
     seeds
 }
 
-fn is_valid_npm_pkg_name(name: &str, had_at_sep: bool) -> bool {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() {
-        return false;
+fn is_valid_npm_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(
+                    c,
+                    '/' | '\\' | '%' | '@' | '?' | '#' | '^' | '~' | '>' | '=' | '<' | '*' | '|'
+                )
+        })
+}
+
+pub(super) fn split_valid_npm_pkg_name(name: &str) -> Option<(Option<&str>, &str)> {
+    if let Some(after_at) = name.strip_prefix('@') {
+        let (scope, pkg) = after_at.split_once('/')?;
+        (is_valid_npm_segment(scope) && is_valid_npm_segment(pkg)).then_some((Some(scope), pkg))
+    } else {
+        is_valid_npm_segment(name).then_some((None, name))
     }
-    if matches!(bytes[0], b'^' | b'~' | b'>' | b'<' | b'=' | b'*') {
-        return false;
-    }
-    if !had_at_sep && bytes[0].is_ascii_digit() {
-        return false;
-    }
-    if name.starts_with('@') && !name.contains('/') {
-        return false;
-    }
-    !name
-        .chars()
-        .any(|c| c.is_whitespace() || matches!(c, '^' | '~' | '>' | '<' | '=' | '*' | '|'))
 }
 
 pub(super) fn extract_npm_alias_name(spec: &str) -> Option<String> {
@@ -154,7 +171,10 @@ pub(super) fn extract_npm_alias_name(spec: &str) -> Option<String> {
         (rest, false)
     };
     let trimmed = name.trim();
-    is_valid_npm_pkg_name(trimmed, had_at).then(|| trimmed.to_string())
+    if !had_at && trimmed.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        return None;
+    }
+    split_valid_npm_pkg_name(trimmed).map(|_| trimmed.to_string())
 }
 
 pub(super) fn propagate_scopes_by_name(
@@ -283,17 +303,7 @@ pub(super) fn push_js_d04(
     out: &mut ParsedSurface,
 ) {
     if d04_seen.insert((name.clone(), scope)) {
-        out.local_findings.push(LocalFinding {
-            rule: RuleId::D04,
-            ecosystem: Ecosystem::Npm,
-            package: name,
-            version,
-            scope,
-            manifest_path: path.to_string(),
-            advisory: "non-standard-source".to_string(),
-            severity: Severity::High,
-            summary,
-        });
+        push_non_standard_d04(out, Ecosystem::Npm, name, version, scope, path, summary);
     }
 }
 
@@ -301,33 +311,29 @@ fn matches_npm_tarball_path(rest: &str, name: &str, version: Option<&str>) -> bo
     let Some(ver) = version else {
         return false;
     };
+    let Some((scope_opt, unscoped)) = split_valid_npm_pkg_name(name) else {
+        return false;
+    };
     let path = rest.split('#').next().unwrap_or(rest);
     let Some((pkg_part, file_part)) = path.split_once("/-/") else {
         return false;
     };
-    let expected_base = if let Some((scope_with_at, unscoped)) = name.split_once('/') {
-        let Some(scope) = scope_with_at.strip_prefix('@') else {
-            return false;
-        };
-        let pkg_matches = pkg_part == name
+    let pkg_matches = if let Some(scope) = scope_opt {
+        pkg_part == name
             || pkg_part
                 .strip_prefix('@')
                 .or_else(|| pkg_part.strip_prefix("%40"))
                 .and_then(|s| s.strip_prefix(scope))
                 .and_then(|s| s.strip_prefix("%2f").or_else(|| s.strip_prefix("%2F")))
-                .is_some_and(|s| s == unscoped);
-        if !pkg_matches {
-            return false;
-        }
-        unscoped
+                .is_some_and(|s| s == unscoped)
     } else {
-        if pkg_part != name {
-            return false;
-        }
-        name
+        pkg_part == name
     };
+    if !pkg_matches {
+        return false;
+    }
     file_part
-        .strip_prefix(expected_base)
+        .strip_prefix(unscoped)
         .and_then(|s| s.strip_prefix('-'))
         .and_then(|s| s.strip_prefix(ver))
         .is_some_and(|s| s == ".tgz")
@@ -385,18 +391,22 @@ pub(super) fn has_unclosed_quote(val: &str) -> bool {
             continue;
         }
         if bytes[i] == quote {
-            return false;
+            let tail = trimmed[i + 2..].trim_start();
+            return !tail.is_empty() && !tail.starts_with('#');
         }
         i += 1;
     }
     true
 }
 
-pub(super) fn parse_yaml_kv(trimmed: &str) -> Option<(&str, &str)> {
+fn parse_yaml_kv(trimmed: &str) -> Option<(&str, &str)> {
     if let Some(quote) = trimmed.chars().next().filter(|&c| c == '\'' || c == '"') {
         let rest = &trimmed[1..];
         let close = rest.find(quote)?;
         let key = &rest[..close];
+        if key.contains('\\') {
+            return None;
+        }
         let after = rest[close + 1..].trim_start();
         let val = after.strip_prefix(':')?.trim();
         return Some((key, val));
@@ -429,7 +439,7 @@ pub(super) fn split_npm_name_and_spec(raw: &str) -> Option<(&str, &str)> {
     };
     let name = &cleaned[..at_pos];
     let spec = &cleaned[at_pos + 1..];
-    if name.is_empty() || spec.is_empty() || name.chars().any(char::is_whitespace) {
+    if spec.is_empty() || split_valid_npm_pkg_name(name).is_none() {
         return None;
     }
     Some((name, spec))
@@ -472,6 +482,58 @@ pub(super) fn is_concrete_semver_like(ver: &str) -> bool {
     valid_core && valid_ext(pre) && valid_ext(build)
 }
 
+fn percent_decode(input: &str) -> String {
+    let mut cur = input.to_string();
+    for _ in 0..4 {
+        let bytes = cur.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        let mut changed = false;
+        while i < bytes.len() {
+            if bytes[i] == b'%'
+                && i + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                )
+            {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                changed = true;
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        if !changed {
+            break;
+        }
+        cur = String::from_utf8_lossy(&out).into_owned();
+    }
+    cur
+}
+
+pub(super) fn is_allowed_berry_patch_ref(patch_ref: &str) -> bool {
+    let decoded = percent_decode(patch_ref);
+    let mut s = decoded.trim();
+    while let Some(rest) = strip_prefix_ignore_ascii_case(s, "optional!") {
+        s = rest.trim();
+    }
+    if s.is_empty()
+        || s.contains("://")
+        || s.starts_with("//")
+        || starts_with_ignore_ascii_case(s, "git+")
+    {
+        return false;
+    }
+    s.starts_with("~/")
+        || s.starts_with("./")
+        || s.starts_with("../")
+        || s.starts_with("builtin<")
+        || s.starts_with("~builtin<")
+        || !s.contains(':')
+}
+
 pub(super) fn is_non_standard_npm_spec(spec: &str) -> bool {
     let s = spec.trim();
     if [
@@ -483,16 +545,32 @@ pub(super) fn is_non_standard_npm_spec(spec: &str) -> bool {
         "github:",
         "gitlab:",
         "bitbucket:",
+        "exec:",
+        "gist:",
     ]
     .iter()
     .any(|p| starts_with_ignore_ascii_case(s, p))
     {
         return true;
     }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(s, "patch:") {
+        let Some((inner, patch_ref)) = rest.split_once('#') else {
+            return true;
+        };
+        let patch_paths = patch_ref.split("::").next().unwrap_or(patch_ref);
+        if !patch_paths.split('&').all(is_allowed_berry_patch_ref) {
+            return true;
+        }
+        let decoded_inner = percent_decode(inner);
+        let Some((_, inner_spec)) = split_npm_name_and_spec(&decoded_inner) else {
+            return true;
+        };
+        return is_non_standard_npm_spec(inner_spec);
+    }
     // GitHub shorthand: `owner/repo` or `owner/repo#ref` (non-scoped, non-local, no whitespace).
     if !s.starts_with('@')
         && !is_local_js_protocol(s)
-        && !["npm:", "patch:", "jsr:"]
+        && !["npm:", "jsr:"]
             .iter()
             .any(|p| starts_with_ignore_ascii_case(s, p))
         && !s.contains(char::is_whitespace)

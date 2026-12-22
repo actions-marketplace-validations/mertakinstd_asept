@@ -1,9 +1,9 @@
 use super::common::{
     JsDepMap, ParsedJsEntry, collect_package_json_scopes, emit_deduped_js_deps,
     extract_npm_alias_name, is_concrete_semver_like, is_local_js_protocol,
-    is_non_standard_npm_spec, is_standard_npm_tarball_url, parse_checked_yaml_kv, parse_yaml_kv,
+    is_non_standard_npm_spec, is_standard_npm_tarball_url, parse_checked_yaml_kv,
     propagate_scopes_by_name, record_js_entry, split_npm_name_and_spec, split_npm_name_version,
-    strip_quotes,
+    split_valid_npm_pkg_name, strip_quotes,
 };
 use crate::ir::{Ecosystem, Scope};
 use crate::parsers::common::{ParsedSurface, push_unparseable_d03, starts_with_ignore_ascii_case};
@@ -254,7 +254,9 @@ pub(super) fn parse(
                             if v.is_empty() {
                                 pkg_sub = PkgSubSection::Resolution;
                             } else if v.starts_with('{') && v.ends_with('}') {
-                                parse_inline_resolution(v, &mut pkg.resolution);
+                                if !parse_inline_resolution(v, &mut pkg.resolution) {
+                                    has_invalid_line = true;
+                                }
                             } else {
                                 has_invalid_line = true;
                             }
@@ -301,7 +303,9 @@ pub(super) fn parse(
                     };
                     match pkg_sub {
                         PkgSubSection::Resolution => {
-                            apply_resolution_field(k, v, &mut pkg.resolution);
+                            if !apply_resolution_field(k, v, &mut pkg.resolution) {
+                                has_invalid_line = true;
+                            }
                         }
                         PkgSubSection::Dependencies => {
                             if let Some(parent_name) = current_pkg_name.as_ref() {
@@ -376,14 +380,21 @@ pub(super) fn parse(
 
     for pkg in packages {
         let split = split_npm_name_version(&pkg.raw_key);
-        let name = pkg
-            .explicit_name
-            .clone()
-            .or_else(|| split.as_ref().map(|(n, _)| n.clone()))
-            .unwrap_or_else(|| pkg.raw_key.trim_start_matches('/').to_string());
-        if name.is_empty() {
+        let key = pkg.raw_key.trim_start_matches('/');
+        let name = if let Some(explicit) = pkg.explicit_name.as_deref() {
+            if split_valid_npm_pkg_name(explicit).is_none() {
+                has_unparseable_entry = true;
+                continue;
+            }
+            explicit.to_string()
+        } else if let Some((n, _)) = split.as_ref() {
+            n.clone()
+        } else if is_non_standard_pnpm_key(key) || is_local_js_protocol(key) {
+            key.to_string()
+        } else {
+            has_unparseable_entry = true;
             continue;
-        }
+        };
 
         let version = pkg
             .explicit_version
@@ -479,6 +490,13 @@ fn is_local_pnpm_package(pkg: &PnpmPackage, has_non_std: bool) -> bool {
     split_npm_name_and_spec(key).is_some_and(|(_, spec)| is_local_js_protocol(spec))
 }
 
+fn is_non_standard_pnpm_key(key: &str) -> bool {
+    starts_with_ignore_ascii_case(key, "github.com/")
+        || starts_with_ignore_ascii_case(key, "gitlab.com/")
+        || starts_with_ignore_ascii_case(key, "bitbucket.org/")
+        || is_non_standard_npm_spec(key)
+}
+
 fn non_standard_pnpm_source(
     pkg: &PnpmPackage,
     name: &str,
@@ -504,11 +522,7 @@ fn non_standard_pnpm_source(
         return None;
     }
     let key = pkg.raw_key.trim_start_matches('/');
-    if starts_with_ignore_ascii_case(key, "github.com/")
-        || starts_with_ignore_ascii_case(key, "gitlab.com/")
-        || starts_with_ignore_ascii_case(key, "bitbucket.org/")
-        || is_non_standard_npm_spec(key)
-    {
+    if is_non_standard_pnpm_key(key) {
         return Some(key.to_string());
     }
     if let Some((_, spec)) = split_npm_name_and_spec(key)
@@ -581,47 +595,82 @@ fn add_edge(parent: &str, dep_key: &str, dep_val: &str, edges: &mut HashMap<Stri
     }
 }
 
-fn parse_inline_resolution(flow: &str, out: &mut PnpmResolution) {
-    let inner = flow
+fn parse_inline_resolution(flow: &str, out: &mut PnpmResolution) -> bool {
+    let Some(inner) = flow
         .trim()
         .strip_prefix('{')
         .and_then(|s| s.strip_suffix('}'))
-        .unwrap_or("");
-    for part in split_flow_items(inner) {
+    else {
+        return false;
+    };
+    if inner.trim().is_empty() {
+        return true;
+    }
+    let Some(items) = split_flow_items(inner) else {
+        return false;
+    };
+    for part in items {
         let trimmed = part.trim();
-        if let Some((k, v)) = parse_yaml_kv(trimmed).or_else(|| trimmed.split_once(':')) {
-            apply_resolution_field(k.trim(), v.trim(), out);
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some((k, v)) = parse_checked_yaml_kv(trimmed) else {
+            return false;
+        };
+        if !apply_resolution_field(k, v, out) {
+            return false;
         }
     }
+    true
 }
 
-fn split_flow_items(s: &str) -> Vec<&str> {
+fn split_flow_items(s: &str) -> Option<Vec<&str>> {
     let mut items = Vec::new();
     let mut start = 0usize;
     let mut quote: Option<u8> = None;
     let bytes = s.as_bytes();
-    for (idx, &b) in bytes.iter().enumerate() {
+    let mut idx = 0usize;
+    while idx < bytes.len() {
+        let b = bytes[idx];
         if let Some(q) = quote {
+            if q == b'"' && b == b'\\' {
+                if idx + 1 >= bytes.len() {
+                    return None;
+                }
+                idx += 2;
+                continue;
+            }
+            if q == b'\'' && b == b'\'' && idx + 1 < bytes.len() && bytes[idx + 1] == b'\'' {
+                idx += 2;
+                continue;
+            }
             if b == q {
                 quote = None;
             }
         } else if b == b'\'' || b == b'"' {
             quote = Some(b);
+        } else if b == b'{' || b == b'}' {
+            return None;
         } else if b == b',' {
             items.push(&s[start..idx]);
             start = idx + 1;
         }
+        idx += 1;
     }
-    if start <= s.len() {
-        items.push(&s[start..]);
+    if quote.is_some() {
+        return None;
     }
-    items
+    items.push(&s[start..]);
+    Some(items)
 }
 
-fn apply_resolution_field(key: &str, val: &str, out: &mut PnpmResolution) {
+fn apply_resolution_field(key: &str, val: &str, out: &mut PnpmResolution) -> bool {
     let cleaned = strip_quotes(val).to_string();
+    if key != "integrity" && cleaned.contains('\\') {
+        return false;
+    }
     if cleaned.is_empty() {
-        return;
+        return true;
     }
     match key {
         "type" => out.res_type = Some(cleaned),
@@ -631,4 +680,5 @@ fn apply_resolution_field(key: &str, val: &str, out: &mut PnpmResolution) {
         "integrity" => out.integrity = Some(cleaned),
         _ => {}
     }
+    true
 }

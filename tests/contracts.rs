@@ -4196,3 +4196,164 @@ fn pipfile_invalid_or_remote_path_and_empty_file_fail_closed() {
         ],
     );
 }
+
+// Guards pnpm inline resolution flow parsing against escaped-quote splitting and malformed flow mappings.
+#[test]
+fn pnpm_inline_resolution_escaped_quotes_and_malformed_flow_fail_closed() {
+    let e = Env::new("pnpm-flow-cache");
+    let f = e.check_file(
+        "pnpm-lock.yaml",
+        "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: {integrity: \"sha512-x\\\"y,tarball: \\\"https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\", tarball: \"https://evil.example/a.tgz\"}\n  bar@1.0.0:\n    resolution: {integrity: 'sha512-a''b', tarball: 'https://evil.example/b.tgz'}\n  clean@1.0.0:\n    resolution: {}\n",
+        1,
+    );
+    for pkg in ["foo", "bar"] {
+        assert_d04(&f, pkg);
+    }
+    assert!(
+        f.iter().all(|x| x["rule"] != "D03"),
+        "unexpected D03 on valid escaped/empty flow mappings: {f:?}"
+    );
+
+    e.unparseable(
+        "pnpm-lock.yaml",
+        &[],
+        &[
+            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: \"sha512-abc\\\"}\n",
+            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: 'sha512-abc}\n",
+            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha512-abc, nested: {a: 1}}\n",
+            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha512-abc, }\n",
+            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {not_a_kv}\n",
+            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: \"sha512-abc\" junk}\n",
+            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {\"tar\\u0062all\": \"https://evil.example/a.tgz\"}\n",
+            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {type: \"g\\u0069t\", repo: \"https://evil.example/r.git\"}\n",
+            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution:\n      tarball: \"https://evil.example/\\u0061.tgz\"\n",
+        ],
+    );
+}
+
+// Guards npm scoped package name validation against path traversal and multi-slash names across all 4 JS lockfiles.
+#[test]
+fn npm_scoped_name_traversal_rejected_across_lockfiles() {
+    let e = Env::new("npm-name-trav-cache");
+    let cases: &[(&str, &[&str])] = &[
+        (
+            "package-lock.json",
+            &[
+                r#"{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/@scope/../../pkg":{"version":"1.0.0","resolved":"https://registry.npmjs.org/@scope/../../pkg/-/pkg-1.0.0.tgz"}}}"#,
+                r#"{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/foo":{"name":"@scope/a/b","version":"1.0.0","resolved":"https://registry.npmjs.org/@scope/a/b/-/b-1.0.0.tgz"}}}"#,
+            ],
+        ),
+        (
+            "pnpm-lock.yaml",
+            &[
+                "lockfileVersion: '9.0'\npackages:\n  '@scope/../../pkg@1.0.0':\n    resolution: {integrity: sha512-abc}\n",
+                "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    name: '@scope/a/b'\n    version: 1.0.0\n    resolution: {integrity: sha512-abc}\n",
+            ],
+        ),
+        (
+            "yarn.lock",
+            &[
+                "# yarn lockfile v1\n\n\"@scope/../../pkg@1.0.0\":\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/@scope/../../pkg/-/pkg-1.0.0.tgz\"\n",
+                "__metadata:\n  version: 8\n\n\"@scope/a/b@npm:1.0.0\":\n  version: 1.0.0\n  resolution: \"@scope/a/b@npm:1.0.0\"\n",
+            ],
+        ),
+        (
+            "bun.lock",
+            &[
+                r#"{"lockfileVersion":1,"packages":{"@scope/../../pkg":["@scope/../../pkg@1.0.0",""]}}"#,
+                r#"{"lockfileVersion":1,"packages":{"@scope/a/b":["@scope/a/b@1.0.0",""]}}"#,
+            ],
+        ),
+    ];
+    for &(file, inputs) in cases {
+        e.unparseable(file, &[], inputs);
+    }
+    for bad in ["@scope/../../pkg", "@scope/a/b"] {
+        assert_no_osv_query(&e.osv, bad);
+    }
+
+    e.check_clean_files(&[(
+        "package-lock.json",
+        r#"{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/@scope/pkg":{"version":"1.2.0","resolved":"https://registry.npmjs.org/@scope%2fpkg/-/pkg-1.2.0.tgz"}}}"#,
+    )]);
+    e.check_clean_files(&[(
+        "yarn.lock",
+        "__metadata:\n  version: 8\n\n\"@scope/pkg@npm:1.2.0\":\n  version: 1.2.0\n  resolution: \"@scope/pkg@npm:1.2.0\"\n",
+    )]);
+}
+
+// Guards package.json overrides/resolutions/pnpm.overrides scanning and exec:/gist:/remote patch: D04 detection.
+#[test]
+fn package_json_overrides_resolutions_and_exec_gist_patch_protocols_emit_d04() {
+    let e = Env::new("pkg-overrides-cache");
+    let pkg_json = r#"{
+  "name": "app",
+  "overrides": {
+    "nested-parent": {
+      ".": "https://evil.example/np.tgz",
+      "child": "exec:./build.js"
+    },
+    "ge-one@>=1.0.0": "https://evil.example/ge1.tgz",
+    "ge-two@>=1.0.0": "patch:ge-two@git%2Bhttps%3A%2F%2Fevil.example%2Fr.git",
+    "no-inner-name": "patch:https%3A%2F%2Fevil.example%2Fb.tgz#./p.patch",
+    "local-patch": "patch:local-patch@npm%3A1.0.0#./patches/a.patch"
+  },
+  "resolutions": {
+    "foo/**/gist-pkg@^1.0.0": "gist:abcdef123456",
+    "@a/b/@scope/yarn-pkg@^2.0.0": "patch:@scope%2Fyarn-pkg@npm%3A2.0.0#https%3A%2F%2Fevil.example%2Fp.patch",
+    "outer/inner-patch": "patch:inner-patch@git%2Bhttps%3A%2F%2Fevil.example%2Fr.git#./p.patch"
+  },
+  "pnpm": {
+    "overrides": {
+      "app@>=1.0.0 > @scope/pnpm-pkg@>=2.0.0": "git+https://evil.example/p.git"
+    }
+  }
+}"#;
+    let f = e.check_file("package.json", pkg_json, 1);
+    assert!(
+        f.iter().all(|x| x["rule"] != "D03"),
+        "overrides/resolutions alone must not emit unlocked D03: {f:?}"
+    );
+    for expected in [
+        "nested-parent",
+        "child",
+        "ge-one",
+        "ge-two",
+        "no-inner-name",
+        "gist-pkg",
+        "@scope/yarn-pkg",
+        "inner-patch",
+        "@scope/pnpm-pkg",
+    ] {
+        let hit = find_finding(&f, "D04", expected);
+        assert_eq!(
+            hit["scope"], "runtime",
+            "expected runtime D04 for {expected}: {hit:?}"
+        );
+    }
+    assert!(
+        f.iter().all(|x| x["package"] != "local-patch"),
+        "unexpected finding for local-patch: {f:?}"
+    );
+
+    let f_ref = e.check_files(
+        &[
+            (
+                "package.json",
+                r#"{"name":"app","devDependencies":{"clean-ref":"^1.0.0","dev-git-ref":"git+https://evil.example/dev-ref.git"},"overrides":{"clean-ref":"$clean-ref","dev-git-ref":"$dev-git-ref"}}"#,
+            ),
+            (
+                "package-lock.json",
+                r#"{"lockfileVersion":3,"packages":{"":{"name":"app"}}}"#,
+            ),
+        ],
+        1,
+    );
+    let ref_hit = find_finding(&f_ref, "D04", "dev-git-ref");
+    assert_eq!(ref_hit["scope"], "runtime");
+    assert_eq!(ref_hit["status"], "blocking");
+    assert!(
+        f_ref.iter().all(|x| x["package"] != "clean-ref"),
+        "unexpected finding for clean-ref: {f_ref:?}"
+    );
+}

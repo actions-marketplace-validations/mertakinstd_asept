@@ -12,7 +12,7 @@ use common::{
     JS_LOCKFILES, JsDepMap, PackageJson, ParsedJsEntry, collect_package_json_scopes,
     emit_deduped_js_deps, extract_npm_alias_name, is_concrete_semver_like,
     is_non_standard_npm_spec, is_standard_npm_tarball_url, propagate_scopes_by_name, push_js_d04,
-    record_js_entry,
+    record_js_entry, split_valid_npm_pkg_name,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -121,6 +121,17 @@ fn parse_package_json(
         }
     }
 
+    for val in [
+        pkg.overrides.as_ref(),
+        pkg.resolutions.as_ref(),
+        pkg.pnpm.as_ref().and_then(|p| p.overrides.as_ref()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        scan_override_map(path, &pkg, val, None, d04_seen, out);
+    }
+
     let has_deps = !pkg.dependencies.is_empty()
         || !pkg.optional_dependencies.is_empty()
         || !pkg.dev_dependencies.is_empty();
@@ -198,7 +209,7 @@ fn parse_package_lock(
             continue;
         }
         let name = extract_npm_name(key, entry.name.as_deref());
-        if name.is_empty() {
+        if split_valid_npm_pkg_name(&name).is_none() {
             continue;
         }
         if let Some((_, install_name)) = key.rsplit_once("node_modules/")
@@ -251,7 +262,8 @@ fn parse_package_lock(
             continue;
         }
         let name = extract_npm_name(&key, entry.name.as_deref());
-        if name.is_empty() {
+        if split_valid_npm_pkg_name(&name).is_none() {
+            has_unparseable_entry = true;
             continue;
         }
         let scope = if propagated.get(&name) == Some(&Scope::Runtime) {
@@ -267,7 +279,7 @@ fn parse_package_lock(
             .map(str::trim)
             .filter(|v| !v.is_empty());
         let ver_non_std = raw_ver
-            .filter(|v| is_non_standard_npm_spec(v))
+            .filter(|v| !starts_with_ignore_ascii_case(v, "patch:") && is_non_standard_npm_spec(v))
             .map(String::from);
         let version = raw_ver
             .filter(|v| is_concrete_semver_like(v))
@@ -306,6 +318,126 @@ fn parse_package_lock(
     }
 
     emit_deduped_js_deps(path, dedup, d04_seen, out);
+}
+
+fn strip_pkg_version_range(token: &str) -> &str {
+    let t = token.trim();
+    if let Some(after_at) = t.strip_prefix('@') {
+        if let Some(slash) = after_at.find('/')
+            && let Some(ver_at) = after_at[slash + 1..].find('@')
+        {
+            return t[..1 + slash + 1 + ver_at].trim();
+        }
+        t
+    } else {
+        t.split_once('@').map_or(t, |(name, _)| name.trim())
+    }
+}
+
+fn normalize_override_pkg_name(raw_key: &str) -> &str {
+    let bytes = raw_key.as_bytes();
+    let mut last_gt_split = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'>' {
+            let next_non_ws = bytes[i + 1..]
+                .iter()
+                .copied()
+                .find(|c| !c.is_ascii_whitespace());
+            if !matches!(next_non_ws, Some(b'=' | b'0'..=b'9')) {
+                last_gt_split = i + 1;
+            }
+        }
+    }
+    let seg = raw_key[last_gt_split..].trim();
+    let seg = seg.rsplit("/**/").next().unwrap_or(seg).trim();
+    let seg = seg.strip_prefix("**/").unwrap_or(seg).trim();
+    let mut rem = seg;
+    let mut last_pkg = seg;
+    while !rem.is_empty() {
+        if rem.starts_with('@') {
+            let Some(scope_slash) = rem.find('/') else {
+                last_pkg = rem;
+                break;
+            };
+            let after_scope = &rem[scope_slash + 1..];
+            if let Some(next_slash) = after_scope.find('/') {
+                last_pkg = &rem[..scope_slash + 1 + next_slash];
+                rem = after_scope[next_slash + 1..].trim_start_matches('/');
+            } else {
+                last_pkg = rem;
+                break;
+            }
+        } else if let Some((pkg, rest)) = rem.split_once('/') {
+            last_pkg = pkg;
+            rem = rest.trim_start_matches('/');
+        } else {
+            last_pkg = rem;
+            break;
+        }
+    }
+    strip_pkg_version_range(last_pkg)
+}
+
+fn resolve_override_ref<'a>(pkg: &'a PackageJson, raw_ref: &str) -> Option<&'a str> {
+    let key = raw_ref.strip_prefix('$')?.trim();
+    [
+        &pkg.dependencies,
+        &pkg.optional_dependencies,
+        &pkg.peer_dependencies,
+        &pkg.dev_dependencies,
+    ]
+    .into_iter()
+    .find_map(|m| m.get(key).map(String::as_str))
+}
+
+fn scan_override_map(
+    path: &str,
+    pkg: &PackageJson,
+    val: &serde_json::Value,
+    parent_pkg: Option<&str>,
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+) {
+    let Some(map) = val.as_object() else {
+        return;
+    };
+    for (raw_key, entry) in map {
+        let pkg_name = if raw_key.trim() == "." {
+            parent_pkg.unwrap_or(".")
+        } else {
+            normalize_override_pkg_name(raw_key)
+        };
+        if pkg_name.is_empty() {
+            continue;
+        }
+        match entry {
+            serde_json::Value::String(spec) => {
+                let trimmed = spec.trim();
+                let effective = if trimmed.starts_with('$') {
+                    resolve_override_ref(pkg, trimmed)
+                } else {
+                    Some(trimmed)
+                };
+                if let Some(eff) = effective
+                    && is_non_standard_npm_spec(eff)
+                {
+                    push_js_d04(
+                        path,
+                        pkg_name.to_string(),
+                        None,
+                        Scope::Runtime,
+                        format!("Non-standard npm override/resolution specifier: {trimmed}"),
+                        d04_seen,
+                        out,
+                    );
+                }
+            }
+            serde_json::Value::Object(_) => {
+                scan_override_map(path, pkg, entry, Some(pkg_name), d04_seen, out);
+            }
+            _ => {}
+        }
+    }
 }
 
 fn extract_npm_name(key: &str, entry_name: Option<&str>) -> String {
