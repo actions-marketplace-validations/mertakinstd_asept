@@ -10,9 +10,10 @@ use crate::parsers::common::{
 };
 use common::{
     JS_LOCKFILES, JsDepMap, PackageJson, ParsedJsEntry, collect_package_json_scopes,
-    emit_deduped_js_deps, extract_npm_alias_name, is_concrete_semver_like,
-    is_non_standard_npm_spec, is_standard_npm_tarball_url, propagate_scopes_by_name, push_js_d04,
-    record_js_entry, split_valid_npm_pkg_name,
+    emit_deduped_js_deps, extract_npm_alias_name, is_authorized_alias, is_concrete_semver_like,
+    is_non_standard_npm_spec, is_standard_npm_tarball_url, join_lock_subdir, norm_parent_dir,
+    propagate_scopes_by_name, push_js_d04, record_js_entry, record_npm_alias,
+    record_transitive_npm_alias, split_valid_npm_pkg_name,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -55,7 +56,7 @@ pub fn parse(
     let mut d04_seen: HashSet<(String, Scope)> = HashSet::new();
     for (path, content) in files {
         match Path::new(path).file_name().and_then(|s| s.to_str()) {
-            Some("package-lock.json") => {
+            Some("package-lock.json" | "npm-shrinkwrap.json") => {
                 parse_package_lock(path, content, files, tracked_paths, &mut d04_seen, out);
             }
             Some("pnpm-lock.yaml") => {
@@ -154,6 +155,10 @@ fn parse_package_lock(
     d04_seen: &mut HashSet<(String, Scope)>,
     out: &mut ParsedSurface,
 ) {
+    let lock_name = Path::new(path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("package-lock.json");
     let lock = match serde_json::from_str::<PackageLock>(content) {
         Ok(lock) => lock,
         Err(e) => {
@@ -161,7 +166,7 @@ fn parse_package_lock(
                 out,
                 Ecosystem::Npm,
                 path,
-                format!("Failed to parse package-lock.json ({path}): {e}"),
+                format!("Failed to parse {lock_name} ({path}): {e}"),
             );
             return;
         }
@@ -175,13 +180,16 @@ fn parse_package_lock(
             Ecosystem::Npm,
             path,
             format!(
-                "Unsupported package-lock.json in {path} (requires lockfileVersion 2 or 3 with packages map)"
+                "Unsupported {lock_name} in {path} (requires lockfileVersion 2 or 3 with packages map)"
             ),
         );
         return;
     };
 
+    let lock_dir = norm_parent_dir(path);
     let mut seeds = collect_package_json_scopes(path, files, tracked_paths);
+    let mut root_aliases = std::mem::take(&mut seeds.aliases);
+    let mut trans_aliases: HashSet<(String, String)> = HashSet::new();
     let mut edges: HashMap<String, Vec<String>> = HashMap::new();
 
     for (key, entry) in &packages {
@@ -189,6 +197,8 @@ fn parse_package_lock(
             continue;
         }
         if !key.contains("node_modules/") {
+            let ws_dir = join_lock_subdir(&lock_dir, key);
+            let trust_aliases = !seeds.pkg_json_dirs.contains(&ws_dir);
             for (dep_name, spec) in entry
                 .dependencies
                 .iter()
@@ -196,12 +206,18 @@ fn parse_package_lock(
                 .chain(entry.peer_dependencies.iter())
             {
                 seeds.runtime.insert(dep_name.clone());
+                if trust_aliases {
+                    record_npm_alias(dep_name, spec, &mut root_aliases);
+                }
                 if let Some(real) = extract_npm_alias_name(spec) {
                     seeds.runtime.insert(real);
                 }
             }
             for (dep_name, spec) in &entry.dev_dependencies {
                 seeds.dev.insert(dep_name.clone());
+                if trust_aliases {
+                    record_npm_alias(dep_name, spec, &mut root_aliases);
+                }
                 if let Some(real) = extract_npm_alias_name(spec) {
                     seeds.dev.insert(real);
                 }
@@ -212,12 +228,20 @@ fn parse_package_lock(
         if split_valid_npm_pkg_name(&name).is_none() {
             continue;
         }
-        if let Some((_, install_name)) = key.rsplit_once("node_modules/")
-            && !install_name.is_empty()
-            && install_name != name
+        let install_slot = key
+            .rsplit_once("node_modules/")
+            .map_or("", |(_, slot)| slot);
+        for (dep_name, spec) in entry
+            .dependencies
+            .iter()
+            .chain(entry.optional_dependencies.iter())
+            .chain(entry.peer_dependencies.iter())
         {
+            record_transitive_npm_alias(install_slot, &name, dep_name, spec, &mut trans_aliases);
+        }
+        if !install_slot.is_empty() && install_slot != name {
             edges
-                .entry(install_name.to_string())
+                .entry(install_slot.to_string())
                 .or_default()
                 .push(name.clone());
         }
@@ -289,7 +313,14 @@ fn parse_package_lock(
             .as_deref()
             .filter(|url| !is_standard_npm_tarball_url(url, &name, version.as_deref()))
             .map(String::from);
-        let non_std_source = resolved_non_std.or(ver_non_std);
+        let unauthorized_alias = key.rsplit_once("node_modules/").and_then(|(prefix, slot)| {
+            let is_top_level = !prefix.contains("node_modules/");
+            let root_ok = is_authorized_alias(slot, &name, &root_aliases);
+            let trans_ok = (!is_top_level || !seeds.direct_non_alias_slots.contains(slot))
+                && is_authorized_alias(slot, &name, &trans_aliases);
+            (!root_ok && !trans_ok).then(|| format!("unauthorized alias {slot} -> {name}"))
+        });
+        let non_std_source = resolved_non_std.or(ver_non_std).or(unauthorized_alias);
 
         if !record_js_entry(
             path,
@@ -313,7 +344,7 @@ fn parse_package_lock(
             out,
             Ecosystem::Npm,
             path,
-            format!("Malformed package-lock.json ({path}): package entry missing version"),
+            format!("Malformed {lock_name} ({path}): package entry missing version"),
         );
     }
 

@@ -22,6 +22,7 @@ const MAX_SURFACE_FILE_BYTES: usize = 64 * 1024 * 1024;
 
 const JS_LOCKFILE_NAMES: &[&str] = &[
     "package-lock.json",
+    "npm-shrinkwrap.json",
     "pnpm-lock.yaml",
     "yarn.lock",
     "bun.lock",

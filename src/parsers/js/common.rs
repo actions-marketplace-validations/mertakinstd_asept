@@ -11,6 +11,7 @@ pub(super) const STANDARD_NPM_PREFIX: &str = "https://registry.npmjs.org/";
 const STANDARD_YARN_PREFIX: &str = "https://registry.yarnpkg.com/";
 pub(super) const JS_LOCKFILES: &[&str] = &[
     "package-lock.json",
+    "npm-shrinkwrap.json",
     "pnpm-lock.yaml",
     "yarn.lock",
     "bun.lock",
@@ -22,6 +23,9 @@ pub(super) type JsDepMap = BTreeMap<(String, String), (Scope, bool, Option<Strin
 pub(super) struct JsScopeSeeds {
     pub runtime: HashSet<String>,
     pub dev: HashSet<String>,
+    pub aliases: HashSet<(String, String)>,
+    pub direct_non_alias_slots: HashSet<String>,
+    pub pkg_json_dirs: HashSet<String>,
 }
 
 pub(super) struct ParsedJsEntry {
@@ -56,12 +60,61 @@ pub(super) struct PackageJson {
     pub pnpm: Option<PnpmPkgConfig>,
 }
 
-fn norm_parent_dir(path: &str) -> String {
+pub(super) fn norm_parent_dir(path: &str) -> String {
     Path::new(path)
         .parent()
         .and_then(|p| p.to_str())
         .unwrap_or("")
         .replace('\\', "/")
+}
+
+pub(super) fn join_lock_subdir(lock_dir: &str, rel: &str) -> String {
+    let mut clean = rel.trim().replace('\\', "/");
+    while let Some(rest) = clean.strip_prefix("./") {
+        clean = rest.to_string();
+    }
+    let clean = clean.trim_matches('/');
+    if clean.is_empty() || clean == "." {
+        lock_dir.to_string()
+    } else if lock_dir.is_empty() {
+        clean.to_string()
+    } else {
+        format!("{lock_dir}/{clean}")
+    }
+}
+
+pub(super) fn record_npm_alias(slot: &str, spec: &str, aliases: &mut HashSet<(String, String)>) {
+    if let Some(real) = extract_npm_alias_name(spec)
+        && real != slot
+    {
+        aliases.insert((slot.to_string(), real));
+    }
+}
+
+pub(super) fn record_transitive_npm_alias(
+    parent_slot: &str,
+    parent_name: &str,
+    dep_slot: &str,
+    spec: &str,
+    trans_aliases: &mut HashSet<(String, String)>,
+) {
+    if let Some(real) = extract_npm_alias_name(spec)
+        && real != dep_slot
+        && dep_slot != parent_slot
+        && dep_slot != parent_name
+        && real != parent_name
+        && real != parent_slot
+    {
+        trans_aliases.insert((dep_slot.to_string(), real));
+    }
+}
+
+pub(super) fn is_authorized_alias(
+    slot: &str,
+    resolved: &str,
+    aliases: &HashSet<(String, String)>,
+) -> bool {
+    slot == resolved || aliases.contains(&(slot.to_string(), resolved.to_string()))
 }
 
 fn has_nested_js_lockfile(
@@ -89,6 +142,7 @@ pub(super) fn collect_package_json_scopes(
     tracked_paths: &HashSet<String>,
 ) -> JsScopeSeeds {
     let mut seeds = JsScopeSeeds::default();
+    let mut non_alias_candidates: HashSet<String> = HashSet::new();
     let lock_dir = norm_parent_dir(lock_path);
     let prefix = if lock_dir.is_empty() {
         String::new()
@@ -110,6 +164,7 @@ pub(super) fn collect_package_json_scopes(
         let Ok(pkg) = serde_json::from_str::<PackageJson>(content) else {
             continue;
         };
+        seeds.pkg_json_dirs.insert(pkg_dir);
         for (name, spec) in pkg
             .dependencies
             .iter()
@@ -117,18 +172,28 @@ pub(super) fn collect_package_json_scopes(
             .chain(pkg.peer_dependencies.iter())
         {
             seeds.runtime.insert(name.clone());
+            record_npm_alias(name, spec, &mut seeds.aliases);
             if let Some(real) = extract_npm_alias_name(spec) {
                 seeds.runtime.insert(real);
+            } else {
+                non_alias_candidates.insert(name.clone());
             }
         }
         for (name, spec) in &pkg.dev_dependencies {
             seeds.dev.insert(name.clone());
+            record_npm_alias(name, spec, &mut seeds.aliases);
             if let Some(real) = extract_npm_alias_name(spec) {
                 seeds.dev.insert(real);
+            } else {
+                non_alias_candidates.insert(name.clone());
             }
         }
     }
 
+    seeds.direct_non_alias_slots = non_alias_candidates
+        .into_iter()
+        .filter(|slot| !seeds.aliases.iter().any(|(s, _)| s == slot))
+        .collect();
     seeds
 }
 

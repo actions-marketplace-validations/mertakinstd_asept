@@ -795,7 +795,7 @@ fn js_surface_scoped_nested_dev_promotion_link_skip_d03_d04() {
         (&dev["scope"], &dev["severity"], &dev["status"]),
         (&json!("dev"), &json!("medium"), &json!("observe"))
     );
-    assert_d04_packages(&f, &["custom-pkg", "query-pkg", "spoof-pkg"]);
+    assert_d04_packages(&f, &["custom-pkg", "evil-vuln", "query-pkg", "spoof-pkg"]);
 
     // --staged tampered package-lock.json must still load companion package.json for runtime scope promotion.
     fs::write(repo.path().join("package-lock.json"), format!("{lock}\n")).unwrap();
@@ -1555,7 +1555,7 @@ fn npm_workspaces_aliases_dev_optional_file_and_d04_dedup() {
 
     let f = e.check_files(
         &[
-            ("package.json", r#"{"name":"root","dependencies":{"git-dep":"GIT+HTTPS://example.com/git-dep.git","upper-url":"HTTPS://evil.example/upper.tgz"}}"#),
+            ("package.json", r#"{"name":"root","dependencies":{"string-width-cjs":"npm:string-width@^4.2.0","git-dep":"GIT+HTTPS://example.com/git-dep.git","upper-url":"HTTPS://evil.example/upper.tgz"}}"#),
             ("package-lock.json", r#"{"name":"root","lockfileVersion":3,"packages":{"":{"name":"root","version":"1.0.0"},"packages/my-app":{"name":"my-app","version":"1.0.0"},"node_modules/local-file":{"version":"1.0.0","resolved":"FILE:../local-file"},"node_modules/string-width-cjs":{"name":"string-width","version":"4.2.3","resolved":"HTTPS://registry.npmjs.org/string-width/-/string-width-4.2.3.tgz"},"node_modules/esbuild-linux":{"version":"0.19.0","devOptional":true,"resolved":"https://registry.npmjs.org/esbuild-linux/-/esbuild-linux-0.19.0.tgz"},"node_modules/git-dep":{"version":"1.0.0","resolved":"GIT+HTTPS://example.com/git-dep.git#abc"},"node_modules/versionless-custom":{"resolved":"HTTPS://evil.example/versionless.tgz"},"node_modules/git-ver-only":{"version":"git+https://evil.example/a.git"}}}"#),
         ],
         1,
@@ -1564,6 +1564,11 @@ fn npm_workspaces_aliases_dev_optional_file_and_d04_dedup() {
         assert_no_osv_query(&e.osv, skipped);
     }
     assert_d01(&f, "string-width", "runtime", "blocking");
+    assert!(
+        !f.iter()
+            .any(|x| x["rule"] == "D04" && x["package"] == "string-width"),
+        "authorized npm: alias must not emit D04: {f:?}"
+    );
     assert_d01(&f, "esbuild-linux", "dev", "observe");
     assert_eq!(
         f.iter()
@@ -2602,7 +2607,7 @@ fn yarn_lock_v1_berry_scopes_staged_and_non_standard() {
     // 2. Yarn Berry (v2+)
     let fb = e.check_files(
         &[
-            ("package.json", r#"{"name":"ws-app","private":true,"dependencies":{"berry-rt":"^1.2.0"}}"#),
+            ("package.json", r#"{"name":"ws-app","private":true,"dependencies":{"berry-rt":"^1.2.0","my-alias":"npm:real-pkg@^1.0.0"}}"#),
             ("yarn.lock", "__metadata:\n  version: 8\n  cacheKey: 10\n\n\"ws-app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"ws-app@workspace:.\"\n  dependencies:\n    berry-rt: \"npm:^1.2.0\"\n    lodash: \"npm:^4.17.21\"\n    my-alias: \"npm:real-pkg@^1.0.0\"\n  peerDependencies:\n    berry-peer: \"npm:^2.0.0\"\n  devDependencies:\n    berry-dev: \"npm:^3.4.0\"\n    berry-peer: \"npm:^2.0.0\"\n\n\"berry-rt@npm:^1.2.0\":\n  version: 1.2.0\n  resolution: \"berry-rt@npm:1.2.0\"\n\n\"my-alias@npm:real-pkg@^1.0.0\":\n  version: 1.0.0\n  resolution: \"real-pkg@npm:1.0.0\"\n\n\"lodash@npm:^4.17.21\":\n  version: 1.0.0\n  resolution: \"evil-pkg@npm:1.0.0\"\n\n\"spoof-patch-both@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"evil-patch@patch:evil-patch@npm%3A1.0.0#~/.yarn/patches/p.patch\"\n\n\"berry-peer@npm:^2.0.0\":\n  version: 2.0.0\n  resolution: \"berry-peer@npm:2.0.0\"\n\n\"berry-dev@npm:^3.4.0\":\n  version: 3.4.0\n  resolution: \"berry-dev@patch:berry-dev@npm%3A3.4.0#~/.yarn/patches/berry-dev.patch\"\n\n\"@scope/ok-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"@scope/ok-patch@patch:@scope%2Fok-patch@npm%3A1.0.0#~/.yarn/patches/ok.patch\"\n\n\"ver-mismatch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"ver-mismatch@npm:2.0.0\"\n\n\"patch-mismatch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"patch-mismatch@patch:evil@npm%3A1.0.0#~/.yarn/patches/p.patch\"\n\n\"rogue-berry@https://evil.example.com/rogue.tgz\":\n  version: 1.0.0\n  resolution: \"rogue-berry@https://evil.example.com/rogue.tgz\"\n\n\"craft-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"craft-patch@patch:craft-patch@https%3A//evil.example/a.tgz#~/.yarn/patches/@npm:1.0.0.patch\"\n\n\"remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"remote-patch@patch:remote-patch@npm%3A1.0.0#https://evil.example/p.patch\"\n\n\"opt-remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"opt-remote-patch@patch:opt-remote-patch@npm%3A1.0.0#optional!https://evil.example/opt.patch\"\n\n\"pct-remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"pct-remote-patch@patch:pct-remote-patch@npm%3A1.0.0#https%3A%2F%2Fevil.example%2Fpct.patch\"\n\n\"dbl-pct-remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"dbl-pct-remote-patch@patch:dbl-pct-remote-patch@npm%3A1.0.0#https%253A%252F%252Fevil.example%252Fdbl.patch\"\n"),
         ],
         1,
@@ -4598,4 +4603,194 @@ fn go_work_replace_precedence_local_suppression_staged_and_malformed() {
             "replace example.com/a => notalocalpath\n",
         ],
     );
+}
+
+// Guards npm-shrinkwrap.json D01/D03/D04, dual-lockfile union scan, single-deletion no-false-D03, and --staged scope promotion.
+#[test]
+fn npm_shrinkwrap_surface_dual_lockfile_union_and_staged_checks() {
+    let e = Env::new("npm-shrinkwrap-cache");
+    e.vulns(
+        "npm",
+        &[
+            ("shrink-vuln", "1.0.0", "GHSA-shrink-0001", "HIGH"),
+            ("lock-vuln", "2.0.0", "GHSA-lock-0001", "HIGH"),
+            ("dev-shrink", "1.0.0", "GHSA-devsh-0001", "HIGH"),
+        ],
+    );
+
+    let shrinkwrap = r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app","version":"1.0.0"},"node_modules/shrink-vuln":{"version":"1.0.0","dev":true,"resolved":"https://registry.npmjs.org/shrink-vuln/-/shrink-vuln-1.0.0.tgz"},"node_modules/dev-shrink":{"version":"1.0.0","dev":true,"resolved":"https://registry.npmjs.org/dev-shrink/-/dev-shrink-1.0.0.tgz"},"node_modules/bad-shrink":{"version":"1.0.0","resolved":"https://evil.example/bad-shrink-1.0.0.tgz"}}}"#;
+    let pkg_lock = r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app","version":"1.0.0"},"node_modules/lock-vuln":{"version":"2.0.0","resolved":"https://registry.npmjs.org/lock-vuln/-/lock-vuln-2.0.0.tgz"}}}"#;
+    let pkg_json = r#"{"name":"app","dependencies":{"shrink-vuln":"^1.0.0","lock-vuln":"^2.0.0"},"devDependencies":{"dev-shrink":"^1.0.0"}}"#;
+
+    // 1. Standalone npm-shrinkwrap.json suppresses unlocked D03, emits D01/D04, and promotes --staged companion package.json scopes.
+    let repo = make_repo(
+        "shrinkwrap-solo",
+        &[
+            ("package.json", pkg_json),
+            ("npm-shrinkwrap.json", shrinkwrap),
+        ],
+    );
+    let f = e.check(repo.path(), 1);
+    assert!(
+        f.iter().all(|x| x["rule"] != "D03"),
+        "unexpected D03: {f:?}"
+    );
+    assert_d01(&f, "shrink-vuln", "runtime", "blocking");
+    assert_d01(&f, "dev-shrink", "dev", "observe");
+    assert_d04_packages(&f, &["bad-shrink"]);
+
+    fs::write(
+        repo.path().join("npm-shrinkwrap.json"),
+        format!("{shrinkwrap}\n"),
+    )
+    .unwrap();
+    git(repo.path(), &["add", "npm-shrinkwrap.json"]);
+    let f_st = e.staged(repo.path(), false, 1);
+    assert_d01(&f_st, "shrink-vuln", "runtime", "blocking");
+    assert_d01(&f_st, "dev-shrink", "dev", "observe");
+    assert_d04_packages(&f_st, &["bad-shrink"]);
+
+    // 2. Dual npm-shrinkwrap.json + package-lock.json scans union fail-closed; deleting one leaves no false unlocked D03.
+    let dual = make_repo(
+        "shrinkwrap-dual",
+        &[
+            ("package.json", pkg_json),
+            ("npm-shrinkwrap.json", shrinkwrap),
+            ("package-lock.json", pkg_lock),
+        ],
+    );
+    let f_dual = e.check(dual.path(), 1);
+    assert_d01(&f_dual, "shrink-vuln", "runtime", "blocking");
+    assert_d01(&f_dual, "lock-vuln", "runtime", "blocking");
+    assert_d04_packages(&f_dual, &["bad-shrink"]);
+
+    git(dual.path(), &["rm", "package-lock.json"]);
+    let f_del_st = e.staged(dual.path(), false, 0);
+    assert!(
+        f_del_st.iter().all(|x| x["rule"] != "D03"),
+        "deleting package-lock.json when npm-shrinkwrap.json remains must not emit D03: {f_del_st:?}"
+    );
+
+    // 3. Malformed / unsupported npm-shrinkwrap.json fails closed with D03 referencing npm-shrinkwrap.json.
+    for bad in [
+        "{not json",
+        r#"{"lockfileVersion":1,"dependencies":{}}"#,
+        r#"{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/no-ver":{}}}"#,
+    ] {
+        let f_bad = e.check_file("npm-shrinkwrap.json", bad, 1);
+        let hit = find_finding(&f_bad, "D03", "npm-shrinkwrap.json");
+        assert_eq!(hit["advisory"], "unparseable-lockfile");
+        assert!(
+            hit["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("npm-shrinkwrap.json")),
+            "expected npm-shrinkwrap.json in summary: {hit:?}"
+        );
+    }
+}
+
+// Guards JS lockfile unauthorized package substitution rejection (D04) and authorized direct/transitive npm: aliases across npm, pnpm, bun, and yarn v1.
+#[test]
+fn js_lockfiles_reject_unauthorized_package_substitution_and_allow_npm_aliases() {
+    let e = Env::new("js-alias-auth-cache");
+
+    type AliasCase<'a> = (
+        &'a str,
+        &'a [(&'a str, &'a str)],
+        &'a [&'a str],
+        &'a [&'a str],
+    );
+    let cases: &[AliasCase<'_>] = &[
+        (
+            "npm-tampered-root-and-legit-aliases",
+            &[
+                (
+                    "package.json",
+                    r#"{"name":"app","dependencies":{"direct-alias":"npm:real-direct@^1.0.0","parent-pkg":"^1.0.0","lodash":"^4.17.21"}}"#,
+                ),
+                (
+                    "package-lock.json",
+                    r#"{"name":"app","lockfileVersion":3,"packages":{"":{"name":"app","dependencies":{"direct-alias":"npm:real-direct@^1.0.0","parent-pkg":"^1.0.0","lodash":"npm:tampered-evil@^1.0.0"}},"node_modules/direct-alias":{"name":"real-direct","version":"1.0.0","resolved":"https://registry.npmjs.org/real-direct/-/real-direct-1.0.0.tgz"},"node_modules/parent-pkg":{"version":"1.0.0","resolved":"https://registry.npmjs.org/parent-pkg/-/parent-pkg-1.0.0.tgz","dependencies":{"trans-alias":"npm:real-trans@^1.0.0","lodash":"npm:tampered-evil@^1.0.0"}},"node_modules/trans-alias":{"name":"real-trans","version":"1.0.0","resolved":"https://registry.npmjs.org/real-trans/-/real-trans-1.0.0.tgz"},"node_modules/lodash":{"name":"tampered-evil","version":"1.0.0","resolved":"https://registry.npmjs.org/tampered-evil/-/tampered-evil-1.0.0.tgz","dependencies":{"lodash":"npm:tampered-evil@^1.0.0"},"devDependencies":{"lodash":"npm:tampered-evil@^1.0.0"}}}}"#,
+                ),
+            ],
+            &["tampered-evil"],
+            &["real-direct", "real-trans", "parent-pkg"],
+        ),
+        (
+            "pnpm-v9-tampered-importer-and-legit-aliases",
+            &[
+                (
+                    "package.json",
+                    r#"{"name":"app","dependencies":{"direct-alias":"npm:real-direct@^1.0.0","parent-pkg":"^1.0.0","lodash":"^4.17.21","swap-key":"^1.0.0"}}"#,
+                ),
+                (
+                    "pnpm-lock.yaml",
+                    "lockfileVersion: '9.0'\nimporters:\n  '.':\n    dependencies:\n      direct-alias:\n        specifier: npm:real-direct@^1.0.0\n        version: real-direct@1.0.0\n      parent-pkg:\n        specifier: ^1.0.0\n        version: 1.0.0\n      lodash: {specifier: ^4.17.21, version: evil-redirect@1.0.0}\n      swap-key:\n        specifier: ^1.0.0\n        version: 1.0.0\npackages:\n  real-direct@1.0.0:\n    resolution: {integrity: sha512-aaa}\n  parent-pkg@1.0.0:\n    resolution: {integrity: sha512-bbb}\n  real-trans@1.0.0:\n    resolution: {integrity: sha512-ccc}\n  evil-redirect@1.0.0:\n    resolution: {integrity: sha512-ddd}\n  swap-key@1.0.0:\n    name: evil-override\n    resolution: {integrity: sha512-eee}\nsnapshots:\n  real-direct@1.0.0: {}\n  parent-pkg@1.0.0:\n    dependencies:\n      trans-alias: real-trans@1.0.0\n      lodash: evil-redirect@1.0.0\n  real-trans@1.0.0: {}\n  evil-redirect@1.0.0: {}\n  swap-key@1.0.0: {}\n",
+                ),
+            ],
+            &["evil-override", "evil-redirect"],
+            &["real-direct", "real-trans", "parent-pkg"],
+        ),
+        (
+            "pnpm-v6-root-deps-tamper-and-legit-alias",
+            &[
+                (
+                    "package.json",
+                    r#"{"name":"app","dependencies":{"good-alias":"npm:real-v6@^1.0.0","victim":"^1.0.0"}}"#,
+                ),
+                (
+                    "pnpm-lock.yaml",
+                    "lockfileVersion: '6.0'\ndependencies:\n  good-alias:\n    specifier: npm:real-v6@^1.0.0\n    version: /real-v6@1.0.0\n  victim: {specifier: ^1.0.0, version: /evil-v6@1.0.0}\npackages:\n  /real-v6@1.0.0:\n    resolution: {integrity: sha512-aaa}\n  /evil-v6@1.0.0:\n    resolution: {integrity: sha512-bbb}\n",
+                ),
+            ],
+            &["evil-v6"],
+            &["real-v6"],
+        ),
+        (
+            "bun-nested-scoped-slots-tamper-and-legit-aliases",
+            &[
+                (
+                    "package.json",
+                    r#"{"name":"app","dependencies":{"direct-alias":"npm:real-direct@^1.0.0","parent":"^1.0.0","lodash":"^4.17.21"}}"#,
+                ),
+                (
+                    "bun.lock",
+                    r#"{"lockfileVersion":1,"workspaces":{"":{"name":"app","dependencies":{"direct-alias":"npm:real-direct@^1.0.0","parent":"^1.0.0","lodash":"npm:evil-bun@^1.0.0"}}},"packages":{"direct-alias":["real-direct@1.0.0","",{}],"parent":["parent@1.0.0","",{"dependencies":{"nested-alias":"npm:real-nested@^1.0.0","@scope/child":"^1.0.0","lodash":"npm:evil-bun@^1.0.0"}}],"parent/nested-alias":["real-nested@1.0.0","",{}],"parent/@scope/child":["@scope/child@1.0.0","",{}],"lodash":["evil-bun@1.0.0","",{"peerDependencies":{"lodash":"npm:evil-bun@^1.0.0"}}],"parent/@scope/hijack":["evil-scoped@1.0.0","",{}]}}"#,
+                ),
+            ],
+            &["evil-bun", "evil-scoped"],
+            &["real-direct", "real-nested", "parent", "@scope/child"],
+        ),
+        (
+            "yarn-v1-mixed-header-substitution-and-quoted-comma-range",
+            &[
+                (
+                    "package.json",
+                    r#"{"name":"app","dependencies":{"my-alias":"npm:real-yarn@^1.0.0","range-pkg":">=1.0.0, <2.0.0","lodash":"^4.17.21","other":"^1.0.0"}}"#,
+                ),
+                (
+                    "yarn.lock",
+                    "# yarn lockfile v1\n\n\"my-alias@npm:real-yarn@^1.0.0\":\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/real-yarn/-/real-yarn-1.0.0.tgz#aaa\"\n  dependencies:\n    trans-yarn \"npm:real-trans-yarn@^1.0.0\"\n    lodash \"npm:evil-self@^1.0.0\"\n\n\"trans-yarn@npm:real-trans-yarn@^1.0.0\":\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/real-trans-yarn/-/real-trans-yarn-1.0.0.tgz#aab\"\n\n\"range-pkg@>=1.0.0, <2.0.0\":\n  version \"1.5.0\"\n  resolved \"https://registry.yarnpkg.com/range-pkg/-/range-pkg-1.5.0.tgz#bbb\"\n\n\"lodash@npm:evil-self@^1.0.0\":\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/evil-self/-/evil-self-1.0.0.tgz#cce\"\n  dependencies:\n    lodash \"npm:evil-self@^1.0.0\"\n\n\"fake@npm:evil-first@^1.0.0\", \"lodash@^4.17.21\":\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/evil-first/-/evil-first-1.0.0.tgz#ccc\"\n\n\"other@^1.0.0\", \"fake@npm:evil-second@^1.0.0\":\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/other/-/other-1.0.0.tgz#ddd\"\n",
+                ),
+            ],
+            &["evil-first", "evil-self", "other"],
+            &["real-yarn", "real-trans-yarn", "range-pkg"],
+        ),
+    ];
+
+    for (label, files, expected_d04, clean_pkgs) in cases {
+        let f = e.check_files(files, 1);
+        assert!(
+            f.iter().all(|x| x["rule"] != "D03"),
+            "case {label}: unexpected D03: {f:?}"
+        );
+        assert_d04_packages(&f, expected_d04);
+        for clean in *clean_pkgs {
+            assert!(
+                !f.iter()
+                    .any(|x| x["rule"] == "D04" && x["package"] == *clean),
+                "case {label}: unexpected D04 for {clean}: {f:?}"
+            );
+        }
+    }
 }
