@@ -1,8 +1,9 @@
 use super::common::{
     JsDepMap, ParsedJsEntry, collect_package_json_scopes, emit_deduped_js_deps,
-    extract_npm_alias_name, is_concrete_semver_like, is_local_js_protocol,
-    is_non_standard_npm_spec, is_standard_npm_tarball_url, propagate_scopes_by_name,
-    record_js_entry, split_npm_name_and_spec,
+    extract_npm_alias_name, is_authorized_alias, is_concrete_semver_like, is_local_js_protocol,
+    is_non_standard_npm_spec, is_standard_npm_tarball_url, join_lock_subdir, norm_parent_dir,
+    propagate_scopes_by_name, record_js_entry, record_npm_alias, record_transitive_npm_alias,
+    split_npm_name_and_spec,
 };
 use crate::ir::{Ecosystem, Scope};
 use crate::parsers::common::{ParsedSurface, push_unparseable_d03};
@@ -10,6 +11,8 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 struct BunEntry {
+    is_top_level: bool,
+    install_slot: String,
     name: String,
     concrete_version: Option<String>,
     non_std_source: Option<String>,
@@ -68,24 +71,45 @@ pub(super) fn parse(
         return;
     };
 
+    let lock_dir = norm_parent_dir(path);
     let mut seeds = collect_package_json_scopes(path, files, tracked_paths);
+    let mut root_aliases = std::mem::take(&mut seeds.aliases);
+    let mut trans_aliases: HashSet<(String, String)> = HashSet::new();
     if let Some(workspaces) = obj.get("workspaces").and_then(Value::as_object) {
-        for ws in workspaces.values().filter_map(Value::as_object) {
-            collect_dep_names(ws.get("dependencies"), &mut seeds.runtime);
-            collect_dep_names(ws.get("optionalDependencies"), &mut seeds.runtime);
-            collect_dep_names(ws.get("peerDependencies"), &mut seeds.runtime);
-            collect_dep_names(ws.get("devDependencies"), &mut seeds.dev);
+        for (ws_key, ws_val) in workspaces {
+            let Some(ws) = ws_val.as_object() else {
+                continue;
+            };
+            let ws_dir = join_lock_subdir(&lock_dir, ws_key);
+            let mut ws_aliases =
+                (!seeds.pkg_json_dirs.contains(&ws_dir)).then_some(&mut root_aliases);
+            collect_dep_names(
+                ws.get("dependencies"),
+                &mut seeds.runtime,
+                ws_aliases.as_deref_mut(),
+            );
+            collect_dep_names(
+                ws.get("optionalDependencies"),
+                &mut seeds.runtime,
+                ws_aliases.as_deref_mut(),
+            );
+            collect_dep_names(
+                ws.get("peerDependencies"),
+                &mut seeds.runtime,
+                ws_aliases.as_deref_mut(),
+            );
+            collect_dep_names(ws.get("devDependencies"), &mut seeds.dev, ws_aliases);
         }
     }
 
     let mut edges: HashMap<String, Vec<String>> = HashMap::new();
     let mut parsed_entries: Vec<BunEntry> = Vec::new();
-    for val in packages.values() {
+    for (pkg_key, val) in packages {
         let Some(arr) = val.as_array() else {
             fail(out, "package entries must be arrays");
             return;
         };
-        match parse_bun_package_entry(arr, &mut edges) {
+        match parse_bun_package_entry(pkg_key, arr, &mut edges, &mut trans_aliases) {
             Ok(Some(entry)) => parsed_entries.push(entry),
             Ok(None) => {}
             Err(()) => {
@@ -99,7 +123,17 @@ pub(super) fn parse(
     let mut dedup: JsDepMap = BTreeMap::new();
     let mut has_unparseable_entry = false;
 
-    for entry in parsed_entries {
+    for mut entry in parsed_entries {
+        let root_ok = is_authorized_alias(&entry.install_slot, &entry.name, &root_aliases);
+        let trans_ok = (!entry.is_top_level
+            || !seeds.direct_non_alias_slots.contains(&entry.install_slot))
+            && is_authorized_alias(&entry.install_slot, &entry.name, &trans_aliases);
+        if entry.non_std_source.is_none() && !root_ok && !trans_ok {
+            entry.non_std_source = Some(format!(
+                "unauthorized alias {} -> {}",
+                entry.install_slot, entry.name
+            ));
+        }
         let scope = propagated
             .get(&entry.name)
             .copied()
@@ -128,9 +162,23 @@ pub(super) fn parse(
     emit_deduped_js_deps(path, dedup, d04_seen, out);
 }
 
+fn bun_install_slot(pkg_key: &str) -> &str {
+    let Some((prefix, last)) = pkg_key.rsplit_once('/') else {
+        return pkg_key;
+    };
+    let prev = prefix.rsplit_once('/').map_or(prefix, |(_, seg)| seg);
+    if prev.starts_with('@') {
+        &pkg_key[prefix.len() - prev.len()..]
+    } else {
+        last
+    }
+}
+
 fn parse_bun_package_entry(
+    pkg_key: &str,
     arr: &[Value],
     edges: &mut HashMap<String, Vec<String>>,
+    authorized_aliases: &mut HashSet<(String, String)>,
 ) -> Result<Option<BunEntry>, ()> {
     let ident = match arr {
         [Value::String(id)]
@@ -151,7 +199,16 @@ fn parse_bun_package_entry(
         return Ok(None);
     }
 
+    let slot_str = bun_install_slot(pkg_key);
+    let is_top_level = slot_str == pkg_key;
+    let install_slot = slot_str.to_string();
     let name = raw_name.to_string();
+    if !install_slot.is_empty() && install_slot != name {
+        edges
+            .entry(install_slot.clone())
+            .or_default()
+            .push(name.clone());
+    }
     let url_opt = arr
         .get(1)
         .and_then(Value::as_str)
@@ -160,8 +217,26 @@ fn parse_bun_package_entry(
 
     let mut dep_names: HashSet<String> = HashSet::new();
     for obj in arr.iter().skip(1).filter_map(Value::as_object) {
-        collect_dep_names(obj.get("dependencies"), &mut dep_names);
-        collect_dep_names(obj.get("optionalDependencies"), &mut dep_names);
+        collect_trans_dep_names(
+            &install_slot,
+            &name,
+            obj.get("dependencies"),
+            &mut dep_names,
+            authorized_aliases,
+        );
+        collect_trans_dep_names(
+            &install_slot,
+            &name,
+            obj.get("optionalDependencies"),
+            &mut dep_names,
+            authorized_aliases,
+        );
+        collect_trans_dep_aliases(
+            &install_slot,
+            &name,
+            obj.get("peerDependencies"),
+            authorized_aliases,
+        );
     }
     if !dep_names.is_empty() {
         edges.entry(name.clone()).or_default().extend(dep_names);
@@ -182,22 +257,68 @@ fn parse_bun_package_entry(
     };
 
     Ok(Some(BunEntry {
+        is_top_level,
+        install_slot,
         name,
         concrete_version,
         non_std_source,
     }))
 }
 
-fn collect_dep_names(val: Option<&Value>, out: &mut HashSet<String>) {
+fn collect_dep_names(
+    val: Option<&Value>,
+    out: &mut HashSet<String>,
+    mut aliases: Option<&mut HashSet<(String, String)>>,
+) {
     let Some(map) = val.and_then(Value::as_object) else {
         return;
     };
     for (name, spec) in map {
         out.insert(name.clone());
-        if let Some(spec_str) = spec.as_str()
-            && let Some(real) = extract_npm_alias_name(spec_str)
-        {
-            out.insert(real);
+        if let Some(spec_str) = spec.as_str() {
+            if let Some(aliases) = aliases.as_deref_mut() {
+                record_npm_alias(name, spec_str, aliases);
+            }
+            if let Some(real) = extract_npm_alias_name(spec_str) {
+                out.insert(real);
+            }
+        }
+    }
+}
+
+fn collect_trans_dep_names(
+    parent_slot: &str,
+    parent_name: &str,
+    val: Option<&Value>,
+    out: &mut HashSet<String>,
+    trans_aliases: &mut HashSet<(String, String)>,
+) {
+    let Some(map) = val.and_then(Value::as_object) else {
+        return;
+    };
+    for (name, spec) in map {
+        out.insert(name.clone());
+        if let Some(spec_str) = spec.as_str() {
+            record_transitive_npm_alias(parent_slot, parent_name, name, spec_str, trans_aliases);
+            if let Some(real) = extract_npm_alias_name(spec_str) {
+                out.insert(real);
+            }
+        }
+    }
+}
+
+fn collect_trans_dep_aliases(
+    parent_slot: &str,
+    parent_name: &str,
+    val: Option<&Value>,
+    trans_aliases: &mut HashSet<(String, String)>,
+) {
+    let Some(map) = val.and_then(Value::as_object) else {
+        return;
+    };
+    for (name, spec) in map {
+        if let Some(spec_str) = spec.as_str() {
+            record_transitive_npm_alias(parent_slot, parent_name, name, spec_str, trans_aliases);
         }
     }
 }

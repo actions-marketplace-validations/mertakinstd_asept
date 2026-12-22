@@ -1,7 +1,8 @@
 use super::common::{
     JsDepMap, ParsedJsEntry, collect_package_json_scopes, emit_deduped_js_deps,
-    extract_npm_alias_name, has_unclosed_quote, is_concrete_semver_like, is_local_js_protocol,
-    is_non_standard_npm_spec, is_standard_yarn_tarball_url, parse_checked_yaml_kv,
+    extract_npm_alias_name, has_unclosed_quote, is_allowed_berry_patch_ref, is_authorized_alias,
+    is_concrete_semver_like, is_local_js_protocol, is_non_standard_npm_spec,
+    is_standard_yarn_tarball_url, join_lock_subdir, norm_parent_dir, parse_checked_yaml_kv,
     propagate_scopes_by_name, record_js_entry, split_npm_name_and_spec, strip_quotes,
 };
 use crate::ir::{Ecosystem, Scope};
@@ -20,6 +21,15 @@ struct YarnEntry {
     deps: Vec<String>,
     peer_deps: Vec<String>,
     dev_deps: Vec<String>,
+    aliases: Vec<(String, String)>,
+}
+
+struct AliasAuthCtx<'a> {
+    allow_unbacked_header: bool,
+    root_aliases: &'a HashSet<(String, String)>,
+    trans_aliases: &'a HashSet<(String, String)>,
+    direct_non_alias_slots: &'a HashSet<String>,
+    directly_resolved_names: &'a HashSet<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -63,20 +73,43 @@ pub(super) fn parse(
         return;
     }
 
+    let lock_dir = norm_parent_dir(path);
     let mut seeds = collect_package_json_scopes(path, files, tracked_paths);
+    let allow_unbacked_header = seeds.pkg_json_dirs.is_empty();
+    let mut root_aliases = std::mem::take(&mut seeds.aliases);
+    let mut trans_aliases: HashSet<(String, String)> = HashSet::new();
+    let mut directly_resolved_names: HashSet<String> = HashSet::new();
     let mut edges: HashMap<String, Vec<String>> = HashMap::new();
 
     for entry in &entries {
         if is_berry
             && let Some(res) = entry.resolution.as_deref()
-            && is_berry_workspace_resolution(res)
+            && let Some(ws_rel) = berry_workspace_rel_dir(res)
         {
             seeds.runtime.extend(entry.deps.iter().cloned());
             seeds.runtime.extend(entry.peer_deps.iter().cloned());
             seeds.dev.extend(entry.dev_deps.iter().cloned());
+            let ws_dir = join_lock_subdir(&lock_dir, ws_rel);
+            if !seeds.pkg_json_dirs.contains(&ws_dir) {
+                root_aliases.extend(entry.aliases.iter().cloned());
+            }
             continue;
         }
         if let Some(name) = entry_package_name(entry) {
+            if entry.specifiers.iter().any(|s| {
+                split_npm_name_and_spec(s)
+                    .is_some_and(|(sn, rng)| sn == name && extract_npm_alias_name(rng).is_none())
+            }) {
+                directly_resolved_names.insert(name.clone());
+            }
+            for (dep_slot, real) in &entry.aliases {
+                let is_self_spec = entry.specifiers.iter().any(|s| {
+                    split_npm_name_and_spec(s).is_some_and(|(sn, _)| sn == dep_slot || sn == real)
+                });
+                if dep_slot != &name && real != &name && !is_self_spec {
+                    trans_aliases.insert((dep_slot.clone(), real.clone()));
+                }
+            }
             for spec in &entry.specifiers {
                 if let Some((spec_name, _)) = split_npm_name_and_spec(spec)
                     && spec_name != name
@@ -94,6 +127,13 @@ pub(super) fn parse(
         }
     }
 
+    let auth_ctx = AliasAuthCtx {
+        allow_unbacked_header,
+        root_aliases: &root_aliases,
+        trans_aliases: &trans_aliases,
+        direct_non_alias_slots: &seeds.direct_non_alias_slots,
+        directly_resolved_names: &directly_resolved_names,
+    };
     let propagated = propagate_scopes_by_name(&seeds.runtime, &seeds.dev, &edges);
     let mut dedup: JsDepMap = BTreeMap::new();
     let mut has_unparseable_entry = false;
@@ -111,7 +151,8 @@ pub(super) fn parse(
             .as_deref()
             .filter(|v| is_concrete_semver_like(v))
             .map(String::from);
-        let non_std_source = non_standard_yarn_source(&entry, is_berry, &name, version.as_deref());
+        let non_std_source =
+            non_standard_yarn_source(&entry, is_berry, &name, version.as_deref(), &auth_ctx);
 
         if !record_js_entry(
             path,
@@ -204,7 +245,7 @@ fn parse_yarn_entries(content: &str, is_berry: bool) -> (Vec<YarnEntry>, bool, b
                 skipping_metadata = true;
                 continue;
             }
-            let specifiers = parse_header_specifiers(&header);
+            let specifiers = parse_header_specifiers(&header, is_berry);
             current = Some(YarnEntry {
                 specifiers,
                 ..YarnEntry::default()
@@ -286,6 +327,9 @@ fn parse_yarn_entries(content: &str, is_berry: bool) -> (Vec<YarnEntry>, bool, b
                 target.push(name.to_string());
             }
             if let Some(real) = extract_npm_alias_name(strip_quotes(dep_val)) {
+                if !name.is_empty() && real != name {
+                    entry.aliases.push((name.to_string(), real.clone()));
+                }
                 target.push(real);
             }
         }
@@ -320,12 +364,39 @@ fn set_checked_field(slot: &mut Option<String>, val: &str, has_invalid: &mut boo
     }
 }
 
-fn parse_header_specifiers(header: &str) -> Vec<String> {
+fn split_outside_double_quotes(s: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut in_quotes = false;
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && in_quotes {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_quotes = !in_quotes;
+        } else if bytes[i] == b',' && !in_quotes {
+            parts.push(&s[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn parse_header_specifiers(header: &str, is_berry: bool) -> Vec<String> {
     let without_colon = header.trim().strip_suffix(':').unwrap_or(header).trim();
-    let unwrapped = strip_quotes(without_colon);
-    unwrapped
-        .split(',')
-        .map(|part| part.trim().trim_matches('"').trim_matches('\'').to_string())
+    let raw_parts: Vec<&str> = if is_berry {
+        strip_quotes(without_colon).split(',').collect()
+    } else {
+        split_outside_double_quotes(without_colon)
+    };
+    raw_parts
+        .into_iter()
+        .map(|part| strip_quotes(part).to_string())
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -368,9 +439,9 @@ fn entry_package_name(entry: &YarnEntry) -> Option<String> {
     None
 }
 
-fn is_berry_workspace_resolution(res: &str) -> bool {
-    split_npm_name_and_spec(res)
-        .is_some_and(|(_, locator)| starts_with_ignore_ascii_case(locator, "workspace:"))
+fn berry_workspace_rel_dir(res: &str) -> Option<&str> {
+    let (_, locator) = split_npm_name_and_spec(res)?;
+    strip_prefix_ignore_ascii_case(locator, "workspace:")
 }
 
 fn is_local_yarn_entry(entry: &YarnEntry, is_berry: bool) -> bool {
@@ -396,58 +467,6 @@ fn is_local_yarn_entry(entry: &YarnEntry, is_berry: bool) -> bool {
         .resolved
         .as_deref()
         .is_some_and(|u| starts_with_ignore_ascii_case(u, "file:"))
-}
-
-fn percent_decode(input: &str) -> String {
-    let mut cur = input.to_string();
-    for _ in 0..4 {
-        let bytes = cur.as_bytes();
-        let mut out = Vec::with_capacity(bytes.len());
-        let mut i = 0;
-        let mut changed = false;
-        while i < bytes.len() {
-            if bytes[i] == b'%'
-                && i + 2 < bytes.len()
-                && let (Some(hi), Some(lo)) = (
-                    (bytes[i + 1] as char).to_digit(16),
-                    (bytes[i + 2] as char).to_digit(16),
-                )
-            {
-                out.push(((hi << 4) | lo) as u8);
-                i += 3;
-                changed = true;
-            } else {
-                out.push(bytes[i]);
-                i += 1;
-            }
-        }
-        if !changed {
-            break;
-        }
-        cur = String::from_utf8_lossy(&out).into_owned();
-    }
-    cur
-}
-
-fn is_allowed_berry_patch_ref(patch_ref: &str) -> bool {
-    let decoded = percent_decode(patch_ref);
-    let mut s = decoded.trim();
-    while let Some(rest) = strip_prefix_ignore_ascii_case(s, "optional!") {
-        s = rest.trim();
-    }
-    if s.is_empty()
-        || s.contains("://")
-        || s.starts_with("//")
-        || starts_with_ignore_ascii_case(s, "git+")
-    {
-        return false;
-    }
-    s.starts_with("~/")
-        || s.starts_with("./")
-        || s.starts_with("../")
-        || s.starts_with("builtin<")
-        || s.starts_with("~builtin<")
-        || !s.contains(':')
 }
 
 fn decode_berry_inner_locator(s: &str) -> String {
@@ -485,14 +504,32 @@ fn decode_berry_inner_locator(s: &str) -> String {
     out
 }
 
-fn specifier_authorizes_name(spec: &str, res_name: &str) -> bool {
+fn specifier_authorizes_name(spec: &str, res_name: &str, auth_ctx: &AliasAuthCtx<'_>) -> bool {
     let Some((spec_name, range)) = split_npm_name_and_spec(spec) else {
         return false;
     };
-    spec_name == res_name || extract_npm_alias_name(range).as_deref() == Some(res_name)
+    if spec_name == res_name {
+        return true;
+    }
+    if extract_npm_alias_name(range).as_deref() != Some(res_name) {
+        return false;
+    }
+    if auth_ctx.allow_unbacked_header
+        || is_authorized_alias(spec_name, res_name, auth_ctx.root_aliases)
+    {
+        return true;
+    }
+    (!auth_ctx.direct_non_alias_slots.contains(spec_name)
+        || auth_ctx.directly_resolved_names.contains(spec_name))
+        && is_authorized_alias(spec_name, res_name, auth_ctx.trans_aliases)
 }
 
-fn is_standard_berry_locator(res: &str, specifiers: &[String], version: Option<&str>) -> bool {
+fn is_standard_berry_locator(
+    res: &str,
+    specifiers: &[String],
+    version: Option<&str>,
+    auth_ctx: &AliasAuthCtx<'_>,
+) -> bool {
     let Some(ver) = version else {
         return false;
     };
@@ -502,7 +539,7 @@ fn is_standard_berry_locator(res: &str, specifiers: &[String], version: Option<&
     if specifiers.is_empty()
         || !specifiers
             .iter()
-            .all(|spec| specifier_authorizes_name(spec, res_name))
+            .all(|spec| specifier_authorizes_name(spec, res_name, auth_ctx))
     {
         return false;
     }
@@ -532,10 +569,25 @@ fn non_standard_yarn_source(
     is_berry: bool,
     name: &str,
     version: Option<&str>,
+    auth_ctx: &AliasAuthCtx<'_>,
 ) -> Option<String> {
     if is_berry && let Some(res) = entry.resolution.as_deref() {
-        return (!is_standard_berry_locator(res, &entry.specifiers, version))
+        return (!is_standard_berry_locator(res, &entry.specifiers, version, auth_ctx))
             .then(|| res.to_string());
+    }
+
+    if entry.specifiers.is_empty()
+        || !entry
+            .specifiers
+            .iter()
+            .all(|s| specifier_authorizes_name(s, name, auth_ctx))
+    {
+        return Some(
+            entry
+                .resolved
+                .clone()
+                .unwrap_or_else(|| entry.specifiers.join(", ")),
+        );
     }
 
     if let Some(url) = entry.resolved.as_deref() {

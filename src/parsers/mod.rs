@@ -38,13 +38,18 @@ fn infer_ecosystem(path: &str) -> Ecosystem {
     match Path::new(path).file_name().and_then(|s| s.to_str()) {
         Some("Cargo.toml" | "Cargo.lock") => Ecosystem::Cargo,
         Some(
-            "package.json" | "package-lock.json" | "pnpm-lock.yaml" | "yarn.lock" | "bun.lock",
+            "package.json"
+            | "package-lock.json"
+            | "npm-shrinkwrap.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lock",
         ) => Ecosystem::Npm,
         Some("uv.lock" | "poetry.lock" | "Pipfile.lock" | "Pipfile" | "pyproject.toml") => {
             Ecosystem::PyPi
         }
         Some(name) if name.starts_with("requirements") && name.ends_with(".txt") => Ecosystem::PyPi,
-        Some("go.mod" | "go.sum") => Ecosystem::Go,
+        Some("go.mod" | "go.sum" | "go.work") => Ecosystem::Go,
         _ => Ecosystem::Npm,
     }
 }

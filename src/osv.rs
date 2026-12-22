@@ -426,7 +426,7 @@ fn fetch_one_detail(client: &OsvClient, id: &str) -> Result<(String, AdvisoryDet
     })?;
     let raw: Value = serde_json::from_str(&resp_text)
         .map_err(|e| FetchError::Transport(format!("parse vuln {id}: {e}")))?;
-    Ok((id.to_string(), parse_advisory_detail(id, &raw)))
+    Ok((id.to_string(), parse_advisory_detail(id, &raw)?))
 }
 
 fn fetch_missing_details(
@@ -597,7 +597,8 @@ fn http_with_retry<F>(retry_base_ms: u64, url: &str, mut send_fn: F) -> Result<S
 where
     F: FnMut() -> Result<ureq::http::Response<ureq::Body>, ureq::Error>,
 {
-    for attempt in 1..=MAX_RETRY_ATTEMPTS {
+    let mut attempt = 1usize;
+    loop {
         match send_fn() {
             Ok(r) => {
                 let status = r.status().as_u16();
@@ -609,6 +610,7 @@ where
                 }
                 if (status == 429 || status >= 500) && attempt < MAX_RETRY_ATTEMPTS {
                     sleep_backoff(retry_base_ms, attempt);
+                    attempt += 1;
                     continue;
                 }
                 if (400..500).contains(&status) && status != 429 {
@@ -619,15 +621,13 @@ where
             Err(e) => {
                 if attempt < MAX_RETRY_ATTEMPTS {
                     sleep_backoff(retry_base_ms, attempt);
+                    attempt += 1;
                     continue;
                 }
                 return Err(FetchError::Transport(format!("request {url} failed: {e}")));
             }
         }
     }
-    Err(FetchError::Transport(format!(
-        "exhausted retries for {url}"
-    )))
 }
 
 fn sleep_backoff(base_ms: u64, attempt: usize) {
@@ -636,8 +636,13 @@ fn sleep_backoff(base_ms: u64, attempt: usize) {
     thread::sleep(Duration::from_millis(delay));
 }
 
-fn parse_advisory_detail(id: &str, raw: &Value) -> AdvisoryDetail {
-    AdvisoryDetail {
+fn parse_advisory_detail(id: &str, raw: &Value) -> Result<AdvisoryDetail, FetchError> {
+    if !raw.is_object() {
+        return Err(FetchError::Protocol(format!(
+            "OSV detail for {id} is not a JSON object"
+        )));
+    }
+    Ok(AdvisoryDetail {
         id: id.to_string(),
         modified: raw
             .get("modified")
@@ -656,7 +661,7 @@ fn parse_advisory_detail(id: &str, raw: &Value) -> AdvisoryDetail {
         severity: extract_severity(raw),
         fixed_version: extract_fixed_version(raw),
         url: extract_advisory_url(id, raw),
-    }
+    })
 }
 
 fn extract_advisory_url(id: &str, raw: &Value) -> String {
