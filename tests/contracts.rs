@@ -3795,3 +3795,76 @@ fn edge_homeless_live_cache_oversized_surface_and_git_safety() {
         "expected clean check despite broken core.fsmonitor, got: {fsmon_findings:?}"
     );
 }
+
+#[test]
+fn osv_detail_non_object_json_fails_closed_without_cache_poisoning() {
+    let repo = make_repo(
+        "osv-non-obj",
+        &[
+            ("Cargo.toml", DEMO_CARGO_TOML),
+            ("Cargo.lock", &cargo_lock(&[("serde", "1.0.100")])),
+        ],
+    );
+
+    // 1. Cold cache: non-object /v1/vulns/{id} JSON payloads fail closed with exit 2
+    // without persisting Layer-1 or Layer-2 cache files.
+    let e_cold = Env::new("osv-non-obj-cold");
+    for (label, payload) in [
+        ("null", json!(null)),
+        ("array", json!([])),
+        ("string", json!("unexpected")),
+        ("number", json!(42)),
+    ] {
+        e_cold.osv.set_pkg_vulns(
+            "crates.io",
+            "serde",
+            "1.0.100",
+            vec![("RUSTSEC-2026-9901".into(), DEFAULT_MODIFIED.into())],
+            payload,
+        );
+        let out = e_cold.run(&["check", repo.s(), "--json"], 2);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("not a JSON object"),
+            "case {label}: expected protocol error on stderr, got: {stderr}"
+        );
+        for subdir in ["queries", "vulns"] {
+            let dir = e_cold.cache.path().join(subdir);
+            let count = fs::read_dir(&dir).map(|rd| rd.count()).unwrap_or(0);
+            assert_eq!(
+                count, 0,
+                "case {label}: expected 0 cached files in {subdir}, found {count}"
+            );
+        }
+    }
+
+    // 2. Stale cache present: non-object detail refresh fails closed with exit 2
+    // (no stale-cache fallback) and leaves the prior valid cache intact for --offline.
+    let e = Env::new("osv-non-obj-stale");
+    e.crates(&[("serde", "1.0.100", "RUSTSEC-2026-9901", "HIGH")]);
+    let initial = e.check(repo.path(), 1);
+    assert_eq!(initial.len(), 1);
+    expire_layer1(e.cache.path());
+
+    e.osv.set_pkg_vulns(
+        "crates.io",
+        "serde",
+        "1.0.100",
+        vec![("RUSTSEC-2026-9901".into(), "2026-02-01T00:00:00Z".into())],
+        json!(null),
+    );
+    let out_fail = e.run(&["check", repo.s(), "--json"], 2);
+    assert!(
+        String::from_utf8_lossy(&out_fail.stderr).contains("not a JSON object"),
+        "expected protocol error without stale fallback, got: {}",
+        String::from_utf8_lossy(&out_fail.stderr)
+    );
+
+    e.osv.clear_requests();
+    let offline_out = e.run(&["check", repo.s(), "--offline", "--json"], 1);
+    let offline_findings = first_repo_findings(&offline_out);
+    assert_eq!(offline_findings.len(), 1);
+    assert_eq!(offline_findings[0]["advisory"], "RUSTSEC-2026-9901");
+    assert_eq!(offline_findings[0]["severity"], "high");
+    assert!(e.osv.requests().is_empty());
+}
