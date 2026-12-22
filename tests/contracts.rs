@@ -4794,3 +4794,335 @@ fn js_lockfiles_reject_unauthorized_package_substitution_and_allow_npm_aliases()
         }
     }
 }
+
+// Guards D02 scoping: only D01 advisories downgrade in dev/build; dev and build D04 stay high/blocking.
+#[test]
+fn d02_downgrades_only_d01_advisories_while_dev_and_build_d04_block() {
+    let e = Env::new("d02-d01-only-cache");
+    e.crates(&[
+        ("dev-high", "1.0.0", "GHSA-dev-high", "HIGH"),
+        ("build-high", "1.0.0", "GHSA-build-high", "HIGH"),
+        ("dev-crit", "1.0.0", "GHSA-dev-crit", "CRITICAL"),
+        ("build-crit", "1.0.0", "GHSA-build-crit", "CRITICAL"),
+    ]);
+
+    let d01_toml = r#"[package]
+name = "demo"
+version = "0.1.0"
+[dev-dependencies]
+dev-high = "1.0.0"
+dev-crit = "1.0.0"
+[build-dependencies]
+build-high = "1.0.0"
+build-crit = "1.0.0"
+"#;
+    let d01_lock = cargo_lock(&[
+        ("dev-high", "1.0.0"),
+        ("dev-crit", "1.0.0"),
+        ("build-high", "1.0.0"),
+        ("build-crit", "1.0.0"),
+    ]);
+    let f = e.check_files(&[("Cargo.toml", d01_toml), ("Cargo.lock", &d01_lock)], 1);
+    for (pkg, scope, sev, status) in [
+        ("dev-high", "dev", "medium", "observe"),
+        ("build-high", "build", "medium", "observe"),
+        ("dev-crit", "dev", "high", "blocking"),
+        ("build-crit", "build", "high", "blocking"),
+    ] {
+        let hit = find_finding(&f, "D01", pkg);
+        assert_eq!(hit["scope"], scope, "D01 scope for {pkg}: {hit:?}");
+        assert_eq!(hit["severity"], sev, "D01 severity for {pkg}: {hit:?}");
+        assert_eq!(hit["status"], status, "D01 status for {pkg}: {hit:?}");
+    }
+
+    let dev_d04_cases = [
+        (
+            "dev",
+            "dev-git",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dev-dependencies]\ndev-git = { git = \"https://evil.example/dev.git\" }\n",
+            "version = 3\n\n[[package]]\nname = \"dev-git\"\nversion = \"0.1.0\"\nsource = \"git+https://evil.example/dev.git#deadbeef\"\n",
+        ),
+        (
+            "build",
+            "build-git",
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[build-dependencies]\nbuild-git = { git = \"https://evil.example/build.git\" }\n",
+            "version = 3\n\n[[package]]\nname = \"build-git\"\nversion = \"0.1.0\"\nsource = \"git+https://evil.example/build.git#deadbeef\"\n",
+        ),
+    ];
+    for (scope, pkg, toml_src, lock_src) in dev_d04_cases {
+        let fd = e.check_files(&[("Cargo.toml", toml_src), ("Cargo.lock", lock_src)], 1);
+        let hit = find_finding(&fd, "D04", pkg);
+        assert_eq!(hit["scope"], scope, "D04 scope for {pkg}: {hit:?}");
+        assert_eq!(hit["severity"], "high", "D04 severity for {pkg}: {hit:?}");
+        assert_eq!(hit["status"], "blocking", "D04 status for {pkg}: {hit:?}");
+    }
+}
+
+// Guards pyproject.toml build-system, PEP 508, uv, poetry D04 detection, staged checks, and lockfile PEP 503 dedup.
+#[test]
+fn pyproject_build_system_custom_indexes_uv_poetry_sources_and_lock_dedup() {
+    let e = Env::new("pyproject-d04-cache");
+
+    // 1. Standard [build-system].requires alone emits 0 D03/D04 without lockfile.
+    let f_clean = e.check_file(
+        "pyproject.toml",
+        "[build-system]\nrequires = [\"hatchling>=1.21\"]\nbuild-backend = \"hatchling.build\"\n[project]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
+        0,
+    );
+    assert!(
+        f_clean.is_empty(),
+        "standard build-system must be clean: {f_clean:?}"
+    );
+
+    // 2. Direct-URL/VCS [build-system], PEP 508 sections, [tool.uv] indexes/find-links/sources + uv.lock PEP 503 dedup.
+    let uv_pyproject = r#"[build-system]
+requires = [
+  "hatchling",
+  "evil-build @ https://evil.example/evil-build-1.0.whl; python_version >= '3.10'",
+  "git+https://evil.example/vcs-build.git"
+]
+
+[project]
+name = "app"
+version = "0.1.0"
+dependencies = [
+  "My_Pkg @ git+https://evil.example/my-pkg.git",
+  "local-file @ file:///opt/local/pkg",
+  "uv-idx-pkg",
+  "uv-canon-pkg",
+  "uv-arr-pkg",
+  "uv-local-pkg",
+  "uv-ws-pkg"
+]
+
+[project.optional-dependencies]
+extra = ["opt-url @ https://evil.example/opt.whl"]
+
+[dependency-groups]
+dev = [
+  { include-group = "lint" },
+  "dev-url @ https://evil.example/dev.whl",
+  "Dev_Src"
+]
+lint = ["ruff"]
+
+[tool.uv]
+dev-dependencies = ["uv-dev-url @ git+https://evil.example/uv-dev.git"]
+constraint-dependencies = ["con-url @ https://evil.example/con.whl"]
+override-dependencies = ["ovr-url @ https://evil.example/ovr.whl"]
+build-constraint-dependencies = ["bcon-url @ https://evil.example/bcon.whl"]
+index-url = "https://corp.example/simple"
+extra-index-url = ["https://pypi.org/simple/", "https://extra.example/simple"]
+find-links = ["./wheels", "https://links.example/wheels/"]
+
+[tool.uv.pip]
+index-url = "https://pipcfg.example/simple"
+
+[tool.uv.extra-build-dependencies]
+some-pkg = ["eb-str @ git+https://evil.example/eb-str.git", { requirement = "eb-tbl @ https://evil.example/eb-tbl.whl", match-runtime = false }]
+
+[[tool.uv.index]]
+name = "official"
+url = "https://pypi.org/simple/"
+
+[[tool.uv.index]]
+name = "private"
+url = "https://priv.example/simple"
+
+[tool.uv.sources]
+uv-idx-pkg = { index = "private" }
+uv-canon-pkg = { index = "official" }
+uv-arr-pkg = [
+  { path = "../local-only", marker = "sys_platform == 'linux'" },
+  { url = "https://evil.example/arr.whl", marker = "sys_platform == 'win32'" }
+]
+uv-local-pkg = { path = "../local-dep" }
+uv-ws-pkg = { workspace = true }
+Dev_Src = { git = "https://evil.example/dev-src.git" }
+"#;
+    let uv_lock = r#"version = 1
+
+[[package]]
+name = "app"
+version = "0.1.0"
+source = { editable = "." }
+dependencies = [{ name = "my-pkg" }]
+
+[package.dev-dependencies]
+dev = [{ name = "dev-src" }]
+
+[[package]]
+name = "my-pkg"
+version = "0.1.0"
+source = { git = "https://evil.example/my-pkg.git" }
+
+[[package]]
+name = "dev-src"
+version = "0.1.0"
+source = { git = "https://evil.example/dev-src.git" }
+"#;
+    let f_uv = e.check_files(&[("pyproject.toml", uv_pyproject), ("uv.lock", uv_lock)], 1);
+    assert!(
+        f_uv.iter().all(|x| x["rule"] != "D03"),
+        "unexpected D03 with uv.lock: {f_uv:?}"
+    );
+    for (pkg, scope) in [
+        ("evil-build", "build"),
+        ("git+https://evil.example/vcs-build.git", "build"),
+        ("bcon-url", "build"),
+        ("eb-str", "build"),
+        ("eb-tbl", "build"),
+        ("opt-url", "runtime"),
+        ("con-url", "runtime"),
+        ("ovr-url", "runtime"),
+        ("dev-url", "dev"),
+        ("uv-dev-url", "dev"),
+        ("https://corp.example/simple", "runtime"),
+        ("https://extra.example/simple", "runtime"),
+        ("https://links.example/wheels/", "runtime"),
+        ("https://pipcfg.example/simple", "runtime"),
+        ("https://priv.example/simple", "runtime"),
+        ("uv-idx-pkg", "runtime"),
+        ("uv-arr-pkg", "runtime"),
+        ("my-pkg", "runtime"),
+        ("dev-src", "dev"),
+    ] {
+        let hit = find_finding(&f_uv, "D04", pkg);
+        assert_eq!(hit["scope"], scope, "scope mismatch for {pkg}: {hit:?}");
+        assert_eq!(hit["severity"], "high", "severity for {pkg}: {hit:?}");
+        assert_eq!(hit["status"], "blocking", "status for {pkg}: {hit:?}");
+    }
+    // PEP 503 1:1 dedup against uv.lock: My_Pkg -> my-pkg (runtime) and Dev_Src -> dev-src (dev) each appear once.
+    for norm in ["my-pkg", "dev-src"] {
+        let count = f_uv
+            .iter()
+            .filter(|x| {
+                x["rule"] == "D04"
+                    && x["package"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase()
+                        .replace('_', "-")
+                        == norm
+            })
+            .count();
+        assert_eq!(count, 1, "expected 1 deduped D04 for {norm}: {f_uv:?}");
+    }
+    for clean_pkg in [
+        "hatchling",
+        "local-file",
+        "uv-canon-pkg",
+        "uv-local-pkg",
+        "uv-ws-pkg",
+        "./wheels",
+        "https://pypi.org/simple/",
+    ] {
+        assert!(
+            f_uv.iter().all(|x| x["package"] != clean_pkg),
+            "unexpected finding for {clean_pkg}: {f_uv:?}"
+        );
+    }
+
+    // 3. [tool.poetry] sources/deps/groups + poetry.lock PEP 503 dedup.
+    let poetry_pyproject = r#"[tool.poetry]
+name = "demo"
+version = "0.1.0"
+
+[[tool.poetry.source]]
+name = "PyPI"
+priority = "primary"
+
+[[tool.poetry.source]]
+name = "corp"
+url = "https://corp.example/simple"
+
+[tool.poetry.dependencies]
+python = "^3.11"
+Corp_Pkg = { version = "^1.0", source = "corp" }
+local-pkg = { path = "../local" }
+pypi-pkg = { version = "^1.0", source = "PyPI" }
+multi-pkg = [
+  { path = "../local-alt", markers = "sys_platform == 'linux'" },
+  { url = "https://evil.example/multi.whl", markers = "sys_platform == 'win32'" }
+]
+
+[tool.poetry.dev-dependencies]
+legacy-dev-git = { git = "https://evil.example/legacy-dev.git" }
+
+[tool.poetry.group.main.dependencies]
+main-url = { url = "https://evil.example/main.whl" }
+
+[tool.poetry.group.test.dependencies]
+test-src = { version = "^1.0", source = "corp" }
+"#;
+    let poetry_lock = r#"[[package]]
+name = "corp-pkg"
+version = "1.0.0"
+groups = ["main"]
+
+[package.source]
+type = "legacy"
+url = "https://corp.example/simple"
+
+[metadata]
+lock-version = "2.0"
+"#;
+    let f_poetry = e.check_files(
+        &[
+            ("pyproject.toml", poetry_pyproject),
+            ("poetry.lock", poetry_lock),
+        ],
+        1,
+    );
+    for (pkg, scope) in [
+        ("https://corp.example/simple", "runtime"),
+        ("corp-pkg", "runtime"),
+        ("multi-pkg", "runtime"),
+        ("main-url", "runtime"),
+        ("legacy-dev-git", "dev"),
+        ("test-src", "dev"),
+    ] {
+        let hit = find_finding(&f_poetry, "D04", pkg);
+        assert_eq!(hit["scope"], scope, "poetry scope for {pkg}: {hit:?}");
+        assert_eq!(
+            hit["status"], "blocking",
+            "poetry status for {pkg}: {hit:?}"
+        );
+    }
+    let corp_count = f_poetry
+        .iter()
+        .filter(|x| {
+            x["rule"] == "D04"
+                && x["package"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .replace('_', "-")
+                    == "corp-pkg"
+        })
+        .count();
+    assert_eq!(
+        corp_count, 1,
+        "expected 1 deduped D04 for corp-pkg: {f_poetry:?}"
+    );
+    for clean_pkg in ["python", "local-pkg", "pypi-pkg"] {
+        assert!(
+            f_poetry.iter().all(|x| x["package"] != clean_pkg),
+            "unexpected poetry finding for {clean_pkg}: {f_poetry:?}"
+        );
+    }
+
+    // 4. --staged pyproject.toml-only D04 check.
+    let staged_repo = make_repo("py-staged", &[("README.md", "hi\n")]);
+    write_repo_file(
+        staged_repo.path(),
+        "pyproject.toml",
+        "[build-system]\nrequires = [\"staged-build @ https://evil.example/sb.whl\"]\n",
+    );
+    git(staged_repo.path(), &["add", "pyproject.toml"]);
+    let f_staged =
+        first_repo_findings(&e.run(&["check", staged_repo.s(), "--staged", "--json"], 1));
+    let sb = find_finding(&f_staged, "D04", "staged-build");
+    assert_eq!(sb["scope"], "build");
+    assert_eq!(sb["status"], "blocking");
+}

@@ -87,11 +87,11 @@ pub fn parse(
 ) {
     let mut d04_seen: HashSet<(String, Scope)> = HashSet::new();
 
-    // Pass 1: lockfiles first so Pipfile.lock D04 findings deduplicate against Pipfile.
+    // Pass 1: lockfiles first so lockfile D04 findings deduplicate against pyproject.toml and Pipfile.
     for (path, content) in files {
         match Path::new(path).file_name().and_then(|s| s.to_str()) {
-            Some("uv.lock") => parse_uv_lock(path, content, out),
-            Some("poetry.lock") => parse_poetry_lock(path, content, out),
+            Some("uv.lock") => parse_uv_lock(path, content, &mut d04_seen, out),
+            Some("poetry.lock") => parse_poetry_lock(path, content, &mut d04_seen, out),
             Some("Pipfile.lock") => parse_pipfile_lock(path, content, &mut d04_seen, out),
             _ => {}
         }
@@ -123,7 +123,9 @@ pub fn parse(
             continue;
         };
         if fname == "pyproject.toml" {
-            parse_pyproject(path, content, files, tracked_paths, out);
+            if !scope_only_paths.contains(path.as_str()) {
+                parse_pyproject(path, content, files, tracked_paths, &mut d04_seen, out);
+            }
         } else if fname == "Pipfile" {
             parse_pipfile(path, content, files, tracked_paths, &mut d04_seen, out);
         } else if is_requirements_path(path) {
@@ -240,7 +242,12 @@ fn has_non_standard_uv_artifact_url(val: &toml::Value) -> bool {
         })
 }
 
-fn parse_uv_lock(path: &str, content: &str, out: &mut ParsedSurface) {
+fn parse_uv_lock(
+    path: &str,
+    content: &str,
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+) {
     let lock = match toml::from_str::<UvLock>(content) {
         Ok(lock) => lock,
         Err(e) => {
@@ -369,7 +376,8 @@ fn parse_uv_lock(path: &str, content: &str, out: &mut ParsedSurface) {
         let version = pkg.version.clone().filter(|v| !v.trim().is_empty());
 
         if is_non_standard {
-            push_d04(
+            push_deduped_py_d04(
+                d04_seen,
                 out,
                 pkg.name.clone(),
                 version.clone(),
@@ -422,7 +430,12 @@ fn is_supported_poetry_lock_version(metadata: Option<&toml::Value>) -> bool {
         && matches!(major.parse::<u32>(), Ok(1 | 2))
 }
 
-fn parse_poetry_lock(path: &str, content: &str, out: &mut ParsedSurface) {
+fn parse_poetry_lock(
+    path: &str,
+    content: &str,
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+) {
     let lock = match toml::from_str::<PoetryLock>(content) {
         Ok(lock) => lock,
         Err(e) => {
@@ -482,7 +495,8 @@ fn parse_poetry_lock(path: &str, content: &str, out: &mut ParsedSurface) {
         let version = pkg.version.filter(|v| !v.trim().is_empty());
 
         if is_non_standard {
-            push_d04(
+            push_deduped_py_d04(
+                d04_seen,
                 out,
                 pkg.name.clone(),
                 version.clone(),
@@ -671,12 +685,13 @@ fn parse_pipfile_lock(
                 .and_then(strip_pipfile_exact_version);
 
             if let Some(src_desc) = non_std_source {
-                let d04_key = (lower_name.clone(), src_desc.to_string());
+                let norm = d04_dedup_key(name);
+                let d04_key = (norm.clone(), src_desc.to_string());
                 let dup_in_default = scope == Scope::Dev && default_d04.contains(&d04_key);
                 if scope == Scope::Runtime {
                     default_d04.insert(d04_key);
                 }
-                let inserted = d04_seen.insert((lower_name.clone(), scope));
+                let inserted = d04_seen.insert((norm, scope));
                 if !dup_in_default && inserted {
                     push_d04(
                         out,
@@ -778,10 +793,9 @@ fn parse_pipfile(
             };
 
             has_external_deps = true;
-            if let Some(src_desc) = non_std_source
-                && d04_seen.insert((name.to_ascii_lowercase(), scope))
-            {
-                push_d04(
+            if let Some(src_desc) = non_std_source {
+                push_deduped_py_d04(
+                    d04_seen,
                     out,
                     name.clone(),
                     None,
@@ -853,6 +867,7 @@ fn parse_pyproject(
     content: &str,
     files: &BTreeMap<String, String>,
     tracked_paths: &HashSet<String>,
+    d04_seen: &mut HashSet<(String, Scope)>,
     out: &mut ParsedSurface,
 ) {
     let doc = match toml::from_str::<toml::Value>(content) {
@@ -912,6 +927,472 @@ fn parse_pyproject(
             ),
         );
     }
+
+    let pyproject_scopes = scan_pyproject_pep508_d04(path, &doc, d04_seen, out);
+    scan_pyproject_uv_d04(path, &doc, &pyproject_scopes, d04_seen, out);
+    scan_pyproject_poetry_d04(path, &doc, d04_seen, out);
+}
+
+fn scope_priority(scope: Scope) -> u8 {
+    match scope {
+        Scope::Runtime | Scope::Ci => 3,
+        Scope::Build => 2,
+        Scope::Dev => 1,
+    }
+}
+
+fn record_pyproject_scope(scopes: &mut HashMap<String, Scope>, name: &str, scope: Scope) {
+    let norm = normalize_pep503_name(name);
+    if norm.is_empty() {
+        return;
+    }
+    scopes
+        .entry(norm)
+        .and_modify(|existing| {
+            if scope_priority(scope) > scope_priority(*existing) {
+                *existing = scope;
+            }
+        })
+        .or_insert(scope);
+}
+
+fn extract_pep508_scope_name(req: &str) -> Option<String> {
+    let base = req.split_once('@').map_or(req, |(lhs, _)| lhs);
+    let name = extract_unpinned_name(base);
+    (!name.is_empty() && !name.contains("://") && !has_non_standard_py_scheme(&name))
+        .then_some(name)
+}
+
+fn scan_pep508_array(
+    path: &str,
+    arr: Option<&toml::Value>,
+    scope: Scope,
+    scopes: &mut HashMap<String, Scope>,
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+) {
+    let Some(items) = arr.and_then(toml::Value::as_array) else {
+        return;
+    };
+    for item in items {
+        let Some(raw) = item
+            .as_str()
+            .or_else(|| item.get("requirement").and_then(toml::Value::as_str))
+        else {
+            continue;
+        };
+        let req = raw.split(';').next().unwrap_or("").trim();
+        if req.is_empty() {
+            continue;
+        }
+        if let Some(name) = extract_pep508_scope_name(req) {
+            record_pyproject_scope(scopes, &name, scope);
+        }
+        if is_non_standard_py_url(req) {
+            push_deduped_py_d04(
+                d04_seen,
+                out,
+                extract_url_pkg_name(req),
+                None,
+                scope,
+                path,
+                format!("Non-standard Python requirement in {path}: {req}"),
+            );
+        }
+    }
+}
+
+fn scan_pyproject_pep508_d04(
+    path: &str,
+    doc: &toml::Value,
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+) -> HashMap<String, Scope> {
+    let mut scopes = HashMap::new();
+    let project = doc.get("project");
+    let uv = doc.get("tool").and_then(|t| t.get("uv"));
+
+    scan_pep508_array(
+        path,
+        doc.get("build-system").and_then(|b| b.get("requires")),
+        Scope::Build,
+        &mut scopes,
+        d04_seen,
+        out,
+    );
+    scan_pep508_array(
+        path,
+        project.and_then(|p| p.get("dependencies")),
+        Scope::Runtime,
+        &mut scopes,
+        d04_seen,
+        out,
+    );
+    if let Some(opt_tbl) = project
+        .and_then(|p| p.get("optional-dependencies"))
+        .and_then(toml::Value::as_table)
+    {
+        for arr in opt_tbl.values() {
+            scan_pep508_array(path, Some(arr), Scope::Runtime, &mut scopes, d04_seen, out);
+        }
+    }
+    if let Some(grp_tbl) = doc.get("dependency-groups").and_then(toml::Value::as_table) {
+        for arr in grp_tbl.values() {
+            scan_pep508_array(path, Some(arr), Scope::Dev, &mut scopes, d04_seen, out);
+        }
+    }
+    for (field, scope) in [
+        ("dev-dependencies", Scope::Dev),
+        ("constraint-dependencies", Scope::Runtime),
+        ("override-dependencies", Scope::Runtime),
+        ("build-constraint-dependencies", Scope::Build),
+    ] {
+        scan_pep508_array(
+            path,
+            uv.and_then(|u| u.get(field)),
+            scope,
+            &mut scopes,
+            d04_seen,
+            out,
+        );
+    }
+    if let Some(extra_build) = uv
+        .and_then(|u| u.get("extra-build-dependencies"))
+        .and_then(toml::Value::as_table)
+    {
+        for arr in extra_build.values() {
+            scan_pep508_array(path, Some(arr), Scope::Build, &mut scopes, d04_seen, out);
+        }
+    }
+    scopes
+}
+
+fn scan_uv_url_field(
+    path: &str,
+    val: &toml::Value,
+    table_prefix: &str,
+    field_name: &str,
+    is_find_links: bool,
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+) {
+    let single = std::slice::from_ref(val);
+    let items = val.as_array().map_or(single, Vec::as_slice);
+    let qualified = format!("{table_prefix}.{field_name}");
+    for item in items {
+        let Some(s) = item.as_str() else {
+            push_deduped_py_d04(
+                d04_seen,
+                out,
+                qualified.clone(),
+                None,
+                Scope::Runtime,
+                path,
+                format!("Non-string {qualified} entry in {path}"),
+            );
+            continue;
+        };
+        let trimmed = s.trim();
+        let flagged = if is_find_links {
+            is_remote_py_file_url(trimmed)
+        } else {
+            !is_canonical_pypi_url(trimmed)
+        };
+        if flagged {
+            let pkg = if trimmed.is_empty() {
+                qualified.clone()
+            } else {
+                trimmed.to_string()
+            };
+            push_deduped_py_d04(
+                d04_seen,
+                out,
+                pkg,
+                None,
+                Scope::Runtime,
+                path,
+                format!("Non-standard {qualified} URL in {path}: {trimmed}"),
+            );
+        }
+    }
+}
+
+fn is_non_standard_py_source_table(
+    tbl: &toml::map::Map<String, toml::Value>,
+    index_key: &str,
+    canonical_indexes: &HashMap<String, bool>,
+) -> bool {
+    let has_git = tbl.contains_key("git");
+    let bad_url = tbl.get("url").is_some_and(|v| {
+        v.as_str()
+            .is_none_or(|s| s.trim().is_empty() || is_remote_py_file_url(s))
+    });
+    let bad_path = tbl
+        .get("path")
+        .is_some_and(|v| v.as_str().is_none_or(is_remote_py_file_url));
+    let bad_index = tbl.get(index_key).is_some_and(|v| match v.as_str() {
+        Some(idx) => {
+            let key = idx.trim().to_ascii_lowercase();
+            canonical_indexes
+                .get(&key)
+                .map_or_else(|| key != "pypi", |&ok| !ok)
+        }
+        None => true,
+    });
+    has_git || bad_url || bad_path || bad_index
+}
+
+fn collect_named_py_indexes(
+    path: &str,
+    entries: Option<&toml::Value>,
+    table_label: &str,
+    fallback_pkg: &str,
+    allow_implicit_pypi_url: bool,
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+) -> HashMap<String, bool> {
+    let mut indexes: HashMap<String, bool> = HashMap::new();
+    let Some(items) = entries.and_then(toml::Value::as_array) else {
+        return indexes;
+    };
+    for entry in items {
+        let name = entry.get("name").and_then(toml::Value::as_str);
+        let is_canon = match entry.get("url") {
+            None if allow_implicit_pypi_url
+                && name.is_some_and(|n| n.trim().eq_ignore_ascii_case("pypi")) =>
+            {
+                true
+            }
+            Some(url_val) => match url_val.as_str() {
+                Some(url) if is_canonical_pypi_url(url) => true,
+                Some(url) => {
+                    let trimmed = url.trim();
+                    let pkg = if trimmed.is_empty() {
+                        name.unwrap_or(fallback_pkg).to_string()
+                    } else {
+                        trimmed.to_string()
+                    };
+                    push_deduped_py_d04(
+                        d04_seen,
+                        out,
+                        pkg,
+                        None,
+                        Scope::Runtime,
+                        path,
+                        format!("Non-standard [[{table_label}]] URL in {path}: {trimmed}"),
+                    );
+                    false
+                }
+                None => {
+                    push_deduped_py_d04(
+                        d04_seen,
+                        out,
+                        name.unwrap_or(fallback_pkg).to_string(),
+                        None,
+                        Scope::Runtime,
+                        path,
+                        format!("Non-string [[{table_label}]] URL in {path}"),
+                    );
+                    false
+                }
+            },
+            None => {
+                push_deduped_py_d04(
+                    d04_seen,
+                    out,
+                    name.unwrap_or(fallback_pkg).to_string(),
+                    None,
+                    Scope::Runtime,
+                    path,
+                    format!("Missing [[{table_label}]] URL in {path}"),
+                );
+                false
+            }
+        };
+        if let Some(n) = name {
+            let key = n.trim().to_ascii_lowercase();
+            indexes
+                .entry(key)
+                .and_modify(|ok| *ok &= is_canon)
+                .or_insert(is_canon);
+        }
+    }
+    indexes
+}
+
+fn scan_uv_index_fields(
+    path: &str,
+    tbl: &toml::map::Map<String, toml::Value>,
+    table_prefix: &str,
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+) -> HashMap<String, bool> {
+    for (field, is_find_links) in [
+        ("index-url", false),
+        ("extra-index-url", false),
+        ("find-links", true),
+    ] {
+        if let Some(val) = tbl.get(field) {
+            scan_uv_url_field(path, val, table_prefix, field, is_find_links, d04_seen, out);
+        }
+    }
+    let idx_label = format!("{table_prefix}.index");
+    collect_named_py_indexes(
+        path,
+        tbl.get("index"),
+        &idx_label,
+        &idx_label,
+        false,
+        d04_seen,
+        out,
+    )
+}
+
+fn scan_pyproject_uv_d04(
+    path: &str,
+    doc: &toml::Value,
+    pyproject_scopes: &HashMap<String, Scope>,
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+) {
+    let Some(uv) = doc
+        .get("tool")
+        .and_then(|t| t.get("uv"))
+        .and_then(toml::Value::as_table)
+    else {
+        return;
+    };
+
+    let mut uv_indexes = scan_uv_index_fields(path, uv, "tool.uv", d04_seen, out);
+    if let Some(pip_tbl) = uv.get("pip").and_then(toml::Value::as_table) {
+        for (k, ok) in scan_uv_index_fields(path, pip_tbl, "tool.uv.pip", d04_seen, out) {
+            uv_indexes.entry(k).and_modify(|v| *v &= ok).or_insert(ok);
+        }
+    }
+
+    if let Some(sources) = uv.get("sources").and_then(toml::Value::as_table) {
+        for (pkg_name, val) in sources {
+            let scope = pyproject_scopes
+                .get(&normalize_pep503_name(pkg_name))
+                .copied()
+                .unwrap_or(Scope::Runtime);
+            let single = std::slice::from_ref(val);
+            let entries = val.as_array().map_or(single, Vec::as_slice);
+            if entries.iter().any(|entry| {
+                entry
+                    .as_table()
+                    .is_some_and(|tbl| is_non_standard_py_source_table(tbl, "index", &uv_indexes))
+            }) {
+                push_deduped_py_d04(
+                    d04_seen,
+                    out,
+                    pkg_name.clone(),
+                    None,
+                    scope,
+                    path,
+                    format!("Non-standard [tool.uv.sources] entry in {path} for {pkg_name}"),
+                );
+            }
+        }
+    }
+}
+
+fn scan_poetry_dep_table(
+    path: &str,
+    table: Option<&toml::Value>,
+    scope: Scope,
+    skip_python: bool,
+    poetry_sources: &HashMap<String, bool>,
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+) {
+    let Some(tbl) = table.and_then(toml::Value::as_table) else {
+        return;
+    };
+    for (pkg_name, val) in tbl {
+        if skip_python && pkg_name.eq_ignore_ascii_case("python") {
+            continue;
+        }
+        let single = std::slice::from_ref(val);
+        let entries = val.as_array().map_or(single, Vec::as_slice);
+        if entries.iter().any(|entry| {
+            entry
+                .as_table()
+                .is_some_and(|t| is_non_standard_py_source_table(t, "source", poetry_sources))
+        }) {
+            push_deduped_py_d04(
+                d04_seen,
+                out,
+                pkg_name.clone(),
+                None,
+                scope,
+                path,
+                format!("Non-standard Poetry dependency source in {path} for {pkg_name}"),
+            );
+        }
+    }
+}
+
+fn scan_pyproject_poetry_d04(
+    path: &str,
+    doc: &toml::Value,
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+) {
+    let Some(poetry) = doc
+        .get("tool")
+        .and_then(|t| t.get("poetry"))
+        .and_then(toml::Value::as_table)
+    else {
+        return;
+    };
+
+    let poetry_sources = collect_named_py_indexes(
+        path,
+        poetry.get("source"),
+        "tool.poetry.source",
+        "tool.poetry.source",
+        true,
+        d04_seen,
+        out,
+    );
+
+    scan_poetry_dep_table(
+        path,
+        poetry.get("dependencies"),
+        Scope::Runtime,
+        true,
+        &poetry_sources,
+        d04_seen,
+        out,
+    );
+    scan_poetry_dep_table(
+        path,
+        poetry.get("dev-dependencies"),
+        Scope::Dev,
+        false,
+        &poetry_sources,
+        d04_seen,
+        out,
+    );
+    if let Some(groups) = poetry.get("group").and_then(toml::Value::as_table) {
+        for (grp_name, grp) in groups {
+            let scope = if grp_name == "main" {
+                Scope::Runtime
+            } else {
+                Scope::Dev
+            };
+            scan_poetry_dep_table(
+                path,
+                grp.get("dependencies"),
+                scope,
+                false,
+                &poetry_sources,
+                d04_seen,
+                out,
+            );
+        }
+    }
 }
 
 fn has_nonempty_array(val: Option<&toml::Value>) -> bool {
@@ -922,6 +1403,46 @@ fn has_nonempty_array(val: Option<&toml::Value>) -> bool {
 fn has_nonempty_array_table(val: Option<&toml::Value>) -> bool {
     val.and_then(toml::Value::as_table)
         .is_some_and(|t| t.values().any(|v| has_nonempty_array(Some(v))))
+}
+
+fn normalize_pep503_name(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_sep = false;
+    for ch in s.trim().chars() {
+        if matches!(ch, '-' | '_' | '.') {
+            if !prev_sep {
+                out.push('-');
+                prev_sep = true;
+            }
+        } else {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        }
+    }
+    out
+}
+
+fn d04_dedup_key(pkg: &str) -> String {
+    let trimmed = pkg.trim();
+    if trimmed.contains("://") {
+        trimmed.trim_end_matches('/').to_ascii_lowercase()
+    } else {
+        normalize_pep503_name(trimmed)
+    }
+}
+
+fn push_deduped_py_d04(
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+    package: String,
+    version: Option<String>,
+    scope: Scope,
+    manifest_path: &str,
+    summary: String,
+) {
+    if d04_seen.insert((d04_dedup_key(&package), scope)) {
+        push_d04(out, package, version, scope, manifest_path, summary);
+    }
 }
 
 fn push_d04(

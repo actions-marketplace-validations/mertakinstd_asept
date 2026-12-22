@@ -266,12 +266,12 @@ fn unique_query_keys(parsed: &ParsedSurface) -> Vec<QueryKey> {
 }
 
 fn build_finding(ctx: &EvalCtx<'_>, raw: RawFinding) -> Finding {
-    let (severity, default_blocking) = match raw.scope {
-        Scope::Runtime | Scope::Ci => (raw.raw_severity, raw.raw_severity >= Severity::Medium),
-        Scope::Dev | Scope::Build => {
+    let (severity, default_blocking) = match (raw.rule, raw.scope) {
+        (RuleId::D01, Scope::Dev | Scope::Build) => {
             let eff = raw.raw_severity.downgrade_one();
             (eff, eff >= Severity::High)
         }
+        _ => (raw.raw_severity, raw.raw_severity >= Severity::Medium),
     };
     let fingerprint = Fingerprint::new(
         raw.rule,
