@@ -1,7 +1,7 @@
 use crate::ir::{Dependency, Ecosystem, LocalFinding, RuleId, Scope, Severity};
 use crate::parsers::common::{
-    ParsedSurface, has_any_sibling_or_ancestor_file, has_sibling_file, push_unlocked_d03,
-    push_unparseable_d03, starts_with_ignore_ascii_case,
+    ParsedSurface, has_any_sibling_or_ancestor_file, has_sibling_file, push_non_standard_d04,
+    push_unlocked_d03, push_unparseable_d03, starts_with_ignore_ascii_case,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -37,6 +37,9 @@ struct UvPackage {
     name: String,
     version: Option<String>,
     source: Option<toml::Value>,
+    sdist: Option<toml::Value>,
+    #[serde(default)]
+    wheels: Vec<toml::Value>,
     #[serde(default)]
     dependencies: Vec<UvDepRef>,
     #[serde(default, rename = "optional-dependencies")]
@@ -48,6 +51,8 @@ struct UvPackage {
 #[derive(Debug, Deserialize)]
 struct UvDepRef {
     name: String,
+    #[serde(default)]
+    extra: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -92,24 +97,24 @@ pub fn parse(
         }
     }
 
-    let r_edges: HashMap<&str, Vec<String>> = files
+    let req_edges: HashMap<&str, (Vec<String>, Vec<String>)> = files
         .iter()
         .filter(|(path, _)| is_requirements_path(path))
-        .map(|(path, content)| (path.as_str(), extract_pip_r_includes(path, content)))
+        .map(|(path, content)| (path.as_str(), extract_pip_includes(path, content)))
         .collect();
-    let runtime_reqs = collect_reachable_requirements(
+    let (runtime_full, runtime_opts) = collect_reachable_requirements(
         files
             .keys()
             .filter(|p| is_runtime_requirements_seed(p))
             .cloned(),
-        &r_edges,
+        &req_edges,
     );
-    let staged_included = collect_reachable_requirements(
+    let (staged_full, staged_opts) = collect_reachable_requirements(
         files
             .keys()
             .filter(|p| is_requirements_path(p) && !scope_only_paths.contains(p.as_str()))
             .cloned(),
-        &r_edges,
+        &req_edges,
     );
 
     // Pass 2: manifests and requirements files.
@@ -122,16 +127,33 @@ pub fn parse(
         } else if fname == "Pipfile" {
             parse_pipfile(path, content, files, tracked_paths, &mut d04_seen, out);
         } else if is_requirements_path(path) {
-            if scope_only_paths.contains(path.as_str()) && !staged_included.contains(path.as_str())
+            let is_scope_only = scope_only_paths.contains(path.as_str());
+            if is_scope_only
+                && !staged_full.contains(path.as_str())
+                && !staged_opts.contains(path.as_str())
             {
                 continue;
             }
-            let scope = if runtime_reqs.contains(path.as_str()) {
+            let pkg_scope = if runtime_full.contains(path.as_str()) {
                 Scope::Runtime
             } else {
                 Scope::Dev
             };
-            parse_requirements(path, scope, content, files, out);
+            let opt_scope = if runtime_opts.contains(path.as_str()) {
+                Scope::Runtime
+            } else {
+                Scope::Dev
+            };
+            let options_only = is_scope_only && !staged_full.contains(path.as_str());
+            parse_requirements(
+                path,
+                pkg_scope,
+                opt_scope,
+                options_only,
+                content,
+                files,
+                out,
+            );
         }
     }
 }
@@ -156,28 +178,43 @@ fn is_runtime_requirements_seed(path: &str) -> bool {
 
 fn collect_reachable_requirements(
     seeds: impl IntoIterator<Item = String>,
-    r_edges: &HashMap<&str, Vec<String>>,
-) -> HashSet<String> {
+    edges: &HashMap<&str, (Vec<String>, Vec<String>)>,
+) -> (HashSet<String>, HashSet<String>) {
     let mut visited = HashSet::new();
+    let mut full = HashSet::new();
+    let mut opts = HashSet::new();
     let mut queue = VecDeque::new();
     for seed in seeds {
-        if visited.insert(seed.clone()) {
-            queue.push_back(seed);
+        if visited.insert((seed.clone(), false)) {
+            queue.push_back((seed, false));
         }
     }
-    while let Some(curr) = queue.pop_front() {
-        if let Some(targets) = r_edges.get(curr.as_str()) {
-            for target in targets {
-                if visited.insert(target.clone()) {
-                    queue.push_back(target.clone());
+    while let Some((curr, is_constraint)) = queue.pop_front() {
+        opts.insert(curr.clone());
+        if !is_constraint {
+            full.insert(curr.clone());
+        }
+        if let Some((r_targets, c_targets)) = edges.get(curr.as_str()) {
+            for target in r_targets {
+                if visited.insert((target.clone(), false)) {
+                    queue.push_back((target.clone(), false));
+                }
+            }
+            for target in c_targets {
+                if visited.insert((target.clone(), true)) {
+                    queue.push_back((target.clone(), true));
                 }
             }
         }
     }
-    visited
+    (full, opts)
 }
 
 const UV_LOCAL_KEYS: &[&str] = &["editable", "virtual", "directory"];
+
+fn is_local_py_path(s: &str) -> bool {
+    !s.trim().is_empty() && !is_remote_py_file_url(s)
+}
 
 fn is_local_uv_source(source: Option<&toml::Value>) -> bool {
     let Some(tbl) = source.and_then(|v| v.as_table()) else {
@@ -187,9 +224,19 @@ fn is_local_uv_source(source: Option<&toml::Value>) -> bool {
         && !tbl.contains_key("url")
         && !tbl.contains_key("registry")
         && UV_LOCAL_KEYS.iter().any(|k| tbl.contains_key(*k))
-        && UV_LOCAL_KEYS.iter().filter_map(|k| tbl.get(*k)).all(|v| {
-            v.as_str()
-                .is_some_and(|s| !s.trim().is_empty() && !is_remote_py_file_url(s))
+        && UV_LOCAL_KEYS
+            .iter()
+            .filter_map(|k| tbl.get(*k))
+            .all(|v| v.as_str().is_some_and(is_local_py_path))
+}
+
+fn has_non_standard_uv_artifact_url(val: &toml::Value) -> bool {
+    val.as_table()
+        .and_then(|tbl| tbl.get("url"))
+        .is_some_and(|u| {
+            !u.as_str().is_some_and(|s| {
+                starts_with_ignore_ascii_case(s.trim(), "https://files.pythonhosted.org/")
+            })
         })
 }
 
@@ -221,47 +268,70 @@ fn parse_uv_lock(path: &str, content: &str, out: &mut ParsedSurface) {
         by_name.entry(pkg.name.as_str()).or_default().push(idx);
     }
 
-    let mut runtime_seeds = HashSet::new();
-    let mut dev_seeds = HashSet::new();
+    let mut runtime_seeds: Vec<&UvDepRef> = Vec::new();
+    let mut dev_seeds: Vec<&UvDepRef> = Vec::new();
     for pkg in &lock.package {
         if is_local_uv_source(pkg.source.as_ref()) {
-            for dep in &pkg.dependencies {
-                runtime_seeds.insert(dep.name.clone());
-            }
+            runtime_seeds.extend(&pkg.dependencies);
             for group in pkg.optional_dependencies.values() {
-                for dep in group {
-                    runtime_seeds.insert(dep.name.clone());
-                }
+                runtime_seeds.extend(group);
             }
             for group in pkg.dev_dependencies.values() {
-                for dep in group {
-                    dev_seeds.insert(dep.name.clone());
-                }
+                dev_seeds.extend(group);
             }
         }
     }
 
     let mut scopes: HashMap<usize, Scope> = HashMap::new();
-    for (seeds, scope) in [(&runtime_seeds, Scope::Runtime), (&dev_seeds, Scope::Dev)] {
-        let mut queue = VecDeque::new();
-        let mut enqueue = |name: &str, queue: &mut VecDeque<usize>| {
-            if let Some(indices) = by_name.get(name) {
-                for &idx in indices {
-                    if !scopes.contains_key(&idx)
-                        || (scope == Scope::Runtime && scopes[&idx] != Scope::Runtime)
-                    {
-                        scopes.insert(idx, scope);
-                        queue.push_back(idx);
+    let mut visited: HashSet<(usize, Option<&str>)> = HashSet::new();
+    fn enqueue_uv_dep<'a>(
+        dep: &'a UvDepRef,
+        scope: Scope,
+        by_name: &HashMap<&str, Vec<usize>>,
+        scopes: &mut HashMap<usize, Scope>,
+        visited: &mut HashSet<(usize, Option<&'a str>)>,
+        queue: &mut VecDeque<(usize, Option<&'a str>)>,
+    ) {
+        if let Some(indices) = by_name.get(dep.name.as_str()) {
+            for &idx in indices {
+                scopes.entry(idx).or_insert(scope);
+                if visited.insert((idx, None)) {
+                    queue.push_back((idx, None));
+                }
+                for ex in &dep.extra {
+                    if visited.insert((idx, Some(ex.as_str()))) {
+                        queue.push_back((idx, Some(ex.as_str())));
                     }
                 }
             }
-        };
-        for name in seeds {
-            enqueue(name, &mut queue);
         }
-        while let Some(curr) = queue.pop_front() {
-            for dep in &lock.package[curr].dependencies {
-                enqueue(&dep.name, &mut queue);
+    }
+    for (seeds, scope) in [(&runtime_seeds, Scope::Runtime), (&dev_seeds, Scope::Dev)] {
+        let mut queue: VecDeque<(usize, Option<&str>)> = VecDeque::new();
+        for dep in seeds {
+            enqueue_uv_dep(dep, scope, &by_name, &mut scopes, &mut visited, &mut queue);
+        }
+        while let Some((curr, extra_opt)) = queue.pop_front() {
+            match extra_opt {
+                None => {
+                    for dep in &lock.package[curr].dependencies {
+                        enqueue_uv_dep(dep, scope, &by_name, &mut scopes, &mut visited, &mut queue);
+                    }
+                }
+                Some(ex) => {
+                    if let Some(deps) = lock.package[curr].optional_dependencies.get(ex) {
+                        for dep in deps {
+                            enqueue_uv_dep(
+                                dep,
+                                scope,
+                                &by_name,
+                                &mut scopes,
+                                &mut visited,
+                                &mut queue,
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -289,7 +359,12 @@ fn parse_uv_lock(path: &str, content: &str, out: &mut ParsedSurface) {
                             .and_then(toml::Value::as_str)
                             .is_some_and(is_remote_py_file_url)
                     })
-            });
+            })
+            || pkg
+                .sdist
+                .as_ref()
+                .is_some_and(has_non_standard_uv_artifact_url)
+            || pkg.wheels.iter().any(has_non_standard_uv_artifact_url);
 
         let version = pkg.version.clone().filter(|v| !v.trim().is_empty());
 
@@ -390,7 +465,7 @@ fn parse_poetry_lock(path: &str, content: &str, out: &mut ParsedSurface) {
         let source_url = pkg.source.as_ref().and_then(|s| s.url.as_deref());
 
         if matches!(source_type, Some("directory" | "file"))
-            && source_url.is_some_and(|u| !u.trim().is_empty() && !is_remote_py_file_url(u))
+            && source_url.is_some_and(is_local_py_path)
         {
             continue;
         }
@@ -453,13 +528,17 @@ enum PipfileEntryKind<'a> {
 fn classify_pipfile_entry<'a>(
     vcs_url: Option<&'a str>,
     file_val: Option<&'a str>,
-    has_path: bool,
+    path_val: Option<&'a str>,
     index: Option<&'a str>,
     sources: &'a [(Option<String>, String)],
 ) -> PipfileEntryKind<'a> {
     let remote_file = file_val.filter(|u| is_remote_py_file_url(u));
-    let is_local_file = file_val.is_some() && remote_file.is_none();
-    if vcs_url.is_none() && remote_file.is_none() && (has_path || is_local_file) {
+    let remote_path = path_val.filter(|u| is_remote_py_file_url(u));
+    if vcs_url.is_none()
+        && remote_file.is_none()
+        && remote_path.is_none()
+        && (path_val.is_some_and(is_local_py_path) || file_val.is_some_and(is_local_py_path))
+    {
         return PipfileEntryKind::LocalSkip;
     }
     let non_std_index = match index {
@@ -489,7 +568,7 @@ fn classify_pipfile_entry<'a>(
             .map(|(_, u)| u.as_str()),
     };
     PipfileEntryKind::External {
-        non_std_source: vcs_url.or(remote_file).or(non_std_index),
+        non_std_source: vcs_url.or(remote_file).or(remote_path).or(non_std_index),
     }
 }
 
@@ -574,16 +653,18 @@ fn parse_pipfile_lock(
                 .iter()
                 .find_map(|k| entry.get(*k).and_then(|v| v.as_str()));
             let file_val = entry.get("file").and_then(|v| v.as_str());
-            let has_path = entry.contains_key("path");
+            let path_val = entry.get("path").and_then(|v| v.as_str());
             let index = entry.get("index").and_then(|v| v.as_str());
 
             let PipfileEntryKind::External { non_std_source } =
-                classify_pipfile_entry(vcs_url, file_val, has_path, index, &sources)
+                classify_pipfile_entry(vcs_url, file_val, path_val, index, &sources)
             else {
                 continue;
             };
 
-            let is_vcs_or_url = vcs_url.is_some() || file_val.is_some_and(is_remote_py_file_url);
+            let is_vcs_or_url = vcs_url.is_some()
+                || file_val.is_some_and(is_remote_py_file_url)
+                || path_val.is_some_and(is_remote_py_file_url);
             let concrete_ver = entry
                 .get("version")
                 .and_then(|v| v.as_str())
@@ -677,21 +758,21 @@ fn parse_pipfile(
             continue;
         };
         for (name, val) in table {
-            let (vcs_url, file_val, has_path, index) = if let Some(entry) = val.as_table() {
+            let (vcs_url, file_val, path_val, index) = if let Some(entry) = val.as_table() {
                 (
                     PIPFILE_VCS_KEYS
                         .iter()
                         .find_map(|k| entry.get(*k).and_then(|v| v.as_str())),
                     entry.get("file").and_then(|v| v.as_str()),
-                    entry.contains_key("path"),
+                    entry.get("path").and_then(|v| v.as_str()),
                     entry.get("index").and_then(|v| v.as_str()),
                 )
             } else {
-                (None, None, false, None)
+                (None, None, None, None)
             };
 
             let PipfileEntryKind::External { non_std_source } =
-                classify_pipfile_entry(vcs_url, file_val, has_path, index, &sources)
+                classify_pipfile_entry(vcs_url, file_val, path_val, index, &sources)
             else {
                 continue;
             };
@@ -787,19 +868,21 @@ fn parse_pyproject(
         }
     };
 
-    let has_project_deps = doc
-        .get("project")
-        .and_then(|p| p.get("dependencies"))
-        .and_then(|d| d.as_array())
-        .is_some_and(|a| !a.is_empty());
+    let has_project_deps =
+        has_nonempty_array(doc.get("project").and_then(|p| p.get("dependencies")));
     let has_optional_deps = has_nonempty_array_table(
         doc.get("project")
             .and_then(|p| p.get("optional-dependencies")),
     );
     let has_dep_groups = has_nonempty_array_table(doc.get("dependency-groups"));
+    let has_uv_dev_deps = has_nonempty_array(
+        doc.get("tool")
+            .and_then(|t| t.get("uv"))
+            .and_then(|u| u.get("dev-dependencies")),
+    );
     let has_poetry = has_poetry_deps(&doc);
 
-    if (has_project_deps || has_optional_deps || has_dep_groups || has_poetry)
+    if (has_project_deps || has_optional_deps || has_dep_groups || has_uv_dev_deps || has_poetry)
         && !has_any_sibling_or_ancestor_file(
             path,
             &["uv.lock", "poetry.lock"],
@@ -831,11 +914,14 @@ fn parse_pyproject(
     }
 }
 
+fn has_nonempty_array(val: Option<&toml::Value>) -> bool {
+    val.and_then(toml::Value::as_array)
+        .is_some_and(|a| !a.is_empty())
+}
+
 fn has_nonempty_array_table(val: Option<&toml::Value>) -> bool {
-    val.and_then(|d| d.as_table()).is_some_and(|t| {
-        t.values()
-            .any(|v| v.as_array().is_some_and(|a| !a.is_empty()))
-    })
+    val.and_then(toml::Value::as_table)
+        .is_some_and(|t| t.values().any(|v| has_nonempty_array(Some(v))))
 }
 
 fn push_d04(
@@ -846,20 +932,28 @@ fn push_d04(
     manifest_path: &str,
     summary: String,
 ) {
-    out.local_findings.push(LocalFinding {
-        rule: RuleId::D04,
-        ecosystem: Ecosystem::PyPi,
+    push_non_standard_d04(
+        out,
+        Ecosystem::PyPi,
         package,
         version,
         scope,
-        manifest_path: manifest_path.to_string(),
-        advisory: "non-standard-source".to_string(),
-        severity: Severity::High,
+        manifest_path,
         summary,
-    });
+    );
 }
 
-fn join_logical_lines(content: &str) -> Vec<String> {
+fn strip_pip_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'#' && (i == 0 || bytes[i - 1].is_ascii_whitespace()) {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+fn preprocess_requirements_lines(content: &str) -> Vec<String> {
     let mut logical = Vec::new();
     let mut current = String::new();
     for raw_line in content.lines() {
@@ -869,9 +963,8 @@ fn join_logical_lines(content: &str) -> Vec<String> {
             }
             continue;
         }
-        if let Some(without_slash) = raw_line.strip_suffix('\\') {
-            current.push_str(without_slash);
-            current.push(' ');
+        if raw_line.ends_with('\\') {
+            current.push_str(raw_line.trim_matches('\\'));
         } else {
             current.push_str(raw_line);
             logical.push(std::mem::take(&mut current));
@@ -881,6 +974,12 @@ fn join_logical_lines(content: &str) -> Vec<String> {
         logical.push(current);
     }
     logical
+        .into_iter()
+        .filter_map(|line| {
+            let trimmed = strip_pip_comment(&line).trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .collect()
 }
 
 const PIP_INDEX_FLAGS: &[(&str, &str)] = &[
@@ -893,17 +992,14 @@ const PIP_EDITABLE_FLAGS: &[(&str, &str)] = &[("--editable", "--ed")];
 const PIP_REQ_FLAGS: &[(&str, &str)] = &[("--requirement", "--requirem")];
 const PIP_CONSTRAINT_FLAGS: &[(&str, &str)] = &[("--constraint", "--cons")];
 
-fn extract_pip_r_includes(path: &str, content: &str) -> Vec<String> {
-    let mut includes = Vec::new();
-    for logical_line in join_logical_lines(content) {
-        let line = logical_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
+fn extract_pip_includes(path: &str, content: &str) -> (Vec<String>, Vec<String>) {
+    let mut r_targets = Vec::new();
+    let mut c_targets = Vec::new();
+    for line in preprocess_requirements_lines(content) {
         let opts_line = if line.starts_with('-') {
-            Some(line)
+            Some(line.as_str())
         } else {
-            split_requirement_and_trailing_opts(line).1
+            split_requirement_and_trailing_opts(&line).1
         };
         let Some(opts) = opts_line else {
             continue;
@@ -914,44 +1010,48 @@ fn extract_pip_r_includes(path: &str, content: &str) -> Vec<String> {
             if take_flag_value(&tokens, &mut i, PIP_INDEX_FLAGS, "-i").is_some()
                 || take_flag_value(&tokens, &mut i, PIP_FIND_LINKS_FLAGS, "-f").is_some()
                 || take_flag_value(&tokens, &mut i, PIP_EDITABLE_FLAGS, "-e").is_some()
-                || take_flag_value(&tokens, &mut i, PIP_CONSTRAINT_FLAGS, "-c").is_some()
             {
-                // Skip non-`-r` option values so they are never misread as `-r`.
-            } else if let Some(target) = take_flag_value(&tokens, &mut i, PIP_REQ_FLAGS, "-r")
+                // Skip non-include option values so they are never misread as `-r`/`-c`.
+            } else if let Some(target) = take_flag_value(&tokens, &mut i, PIP_REQ_FLAGS, "-r") {
+                if !is_remote_py_file_url(target)
+                    && !is_non_standard_py_url(target)
+                    && let Some(resolved) = resolve_relative_repo_path(path, target)
+                {
+                    r_targets.push(resolved);
+                }
+            } else if let Some(target) =
+                take_flag_value(&tokens, &mut i, PIP_CONSTRAINT_FLAGS, "-c")
                 && !is_remote_py_file_url(target)
                 && !is_non_standard_py_url(target)
                 && let Some(resolved) = resolve_relative_repo_path(path, target)
             {
-                includes.push(resolved);
+                c_targets.push(resolved);
             }
             i += 1;
         }
     }
-    includes
+    (r_targets, c_targets)
 }
 
 fn parse_requirements(
     path: &str,
-    scope: Scope,
+    pkg_scope: Scope,
+    opt_scope: Scope,
+    options_only: bool,
     content: &str,
     files: &BTreeMap<String, String>,
     out: &mut ParsedSurface,
 ) {
-    for logical_line in join_logical_lines(content) {
-        let line = logical_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-
+    for line in preprocess_requirements_lines(content) {
         // Handle pip source/index/editable/include option lines (including multi-flag and attached short flags).
         if line.starts_with('-') {
-            inspect_pip_option_line(path, line, scope, files, out);
+            inspect_pip_option_line(path, &line, pkg_scope, opt_scope, options_only, files, out);
             continue;
         }
 
-        let (without_opts, trailing_opts) = split_requirement_and_trailing_opts(line);
+        let (without_opts, trailing_opts) = split_requirement_and_trailing_opts(&line);
         if let Some(opts) = trailing_opts {
-            inspect_pip_option_line(path, opts, scope, files, out);
+            inspect_pip_option_line(path, opts, pkg_scope, opt_scope, options_only, files, out);
         }
         let spec = without_opts.split(';').next().unwrap_or("").trim();
         if spec.is_empty() {
@@ -963,10 +1063,13 @@ fn parse_requirements(
                 out,
                 extract_url_pkg_name(spec),
                 None,
-                scope,
+                opt_scope,
                 path,
                 format!("Non-standard Python requirement in {path}: {spec}"),
             );
+            continue;
+        }
+        if options_only {
             continue;
         }
 
@@ -979,7 +1082,7 @@ fn parse_requirements(
                     name: name.to_string(),
                     version: Some(ver.to_string()),
                     commit: None,
-                    scope,
+                    scope: pkg_scope,
                     manifest_path: path.to_string(),
                 });
                 continue;
@@ -993,7 +1096,7 @@ fn parse_requirements(
             ecosystem: Ecosystem::PyPi,
             package: pkg_name,
             version: None,
-            scope,
+            scope: pkg_scope,
             manifest_path: path.to_string(),
             advisory: "unpinned-spec".to_string(),
             severity: Severity::High,
@@ -1101,7 +1204,9 @@ fn resolve_relative_repo_path(base_file: &str, target: &str) -> Option<String> {
 fn inspect_pip_option_line(
     path: &str,
     line: &str,
-    scope: Scope,
+    pkg_scope: Scope,
+    opt_scope: Scope,
+    options_only: bool,
     files: &BTreeMap<String, String>,
     out: &mut ParsedSurface,
 ) {
@@ -1114,7 +1219,7 @@ fn inspect_pip_option_line(
                     out,
                     url.to_string(),
                     None,
-                    scope,
+                    opt_scope,
                     path,
                     format!("Non-standard Python index URL in {path}: {url}"),
                 );
@@ -1125,18 +1230,18 @@ fn inspect_pip_option_line(
                     out,
                     target.to_string(),
                     None,
-                    scope,
+                    opt_scope,
                     path,
                     format!("Non-standard Python find-links URL in {path}: {target}"),
                 );
             }
         } else if let Some(target) = take_flag_value(&tokens, &mut i, PIP_EDITABLE_FLAGS, "-e") {
-            if is_non_standard_py_url(target) {
+            if !options_only && is_non_standard_py_url(target) {
                 push_d04(
                     out,
                     extract_url_pkg_name(target),
                     None,
-                    scope,
+                    pkg_scope,
                     path,
                     format!("Non-standard editable Python requirement in {path}: {line}"),
                 );
@@ -1149,7 +1254,7 @@ fn inspect_pip_option_line(
                     out,
                     target.to_string(),
                     None,
-                    scope,
+                    opt_scope,
                     path,
                     format!("Non-standard Python requirement include in {path}: {target}"),
                 );

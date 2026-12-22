@@ -3970,3 +3970,229 @@ source = \"git+https://example.com/git-patch.git#deadbeef\"
         "malformed Cargo.lock should not query OSV"
     );
 }
+
+#[test]
+fn pip_requirements_comment_fragments_continuations_and_constraint_options() {
+    let e = Env::new("py-req-preprocess-c");
+    e.vulns(
+        "PyPI",
+        &[
+            ("requests", "2.31.0", "PYSEC-req-0001", "HIGH"),
+            ("pytest", "8.0.0", "PYSEC-pytest-0001", "HIGH"),
+            ("nested-pkg", "1.0.0", "PYSEC-nested-0001", "HIGH"),
+        ],
+    );
+
+    // 1. Raw `\` continuation (no extra space), `#` comment non-continuation, and `#egg=` fragment + trailing option.
+    let f_pre = e.check_file(
+        "requirements.txt",
+        concat!(
+            "# comment ending with backslash \\\n",
+            "requests==2.31.0\n",
+            "--extra-index-\\\n",
+            "url https://wrapped-flag.example/simple\n",
+            "--extra-index-url\\\\\n",
+            " https://double-slash-flag.example/simple\n",
+            "wrapped @ https://wrapped-url.example/\\\n",
+            "pkg-1.0.whl\n",
+            "fragpkg @ https://frag.example/a.whl#egg=fragpkg --extra-index-url https://after-frag.example/simple # inline comment\n",
+        ),
+        1,
+    );
+    assert_d01(&f_pre, "requests", "runtime", "blocking");
+    assert_d04_packages(
+        &f_pre,
+        &[
+            "fragpkg",
+            "https://after-frag.example/simple",
+            "https://double-slash-flag.example/simple",
+            "https://wrapped-flag.example/simple",
+            "wrapped",
+        ],
+    );
+
+    // 2. `-c` promotes global finder options + nested `-r` packages to runtime, keeping direct `-c` pins in dev.
+    let f_c = e.check_files(
+        &[
+            (
+                "requirements.txt",
+                "-c requirements-dev.txt\nrequests==2.31.0\n",
+            ),
+            (
+                "requirements-dev.txt",
+                concat!(
+                    "--extra-index-url https://c-opt.example/simple\n",
+                    "-f https://c-links.example/wheels/\n",
+                    "c-url-pkg @ https://evil.example/c-url-pkg-1.0.whl\n",
+                    "-r requirements-dev-nested.txt\n",
+                    "pytest==8.0.0\n",
+                ),
+            ),
+            ("requirements-dev-nested.txt", "nested-pkg==1.0.0\n"),
+        ],
+        1,
+    );
+    assert_d01(&f_c, "requests", "runtime", "blocking");
+    assert_d01(&f_c, "pytest", "dev", "observe");
+    assert_d01(&f_c, "nested-pkg", "runtime", "blocking");
+    for opt_url in [
+        "https://c-opt.example/simple",
+        "https://c-links.example/wheels/",
+        "c-url-pkg",
+    ] {
+        let f = find_finding(&f_c, "D04", opt_url);
+        assert_eq!(
+            f["scope"], "runtime",
+            "expected runtime D04 for {opt_url}: {f:?}"
+        );
+        assert_eq!(
+            f["status"], "blocking",
+            "expected blocking D04 for {opt_url}: {f:?}"
+        );
+    }
+
+    // 3. `--staged`: staging requirements.txt with `-c` inspects unstaged `-c` options without leaking dev package pins.
+    let staged_repo = make_repo(
+        "py-staged-c-opts",
+        &[
+            ("requirements.txt", "clean-pkg==1.0.0\n"),
+            (
+                "requirements-dev.txt",
+                "--extra-index-url https://staged-c-opt.example/simple\nc-staged-url @ https://evil.example/cs.whl\npytest==8.0.0\n",
+            ),
+        ],
+    );
+    write_repo_file(
+        staged_repo.path(),
+        "requirements.txt",
+        "-c requirements-dev.txt\nclean-pkg==1.0.0\n",
+    );
+    git(staged_repo.path(), &["add", "requirements.txt"]);
+    let f_staged = e.staged(staged_repo.path(), false, 1);
+    for expected in ["https://staged-c-opt.example/simple", "c-staged-url"] {
+        let d04 = find_finding(&f_staged, "D04", expected);
+        assert_eq!(d04["scope"], "runtime");
+        assert_eq!(d04["status"], "blocking");
+    }
+    assert!(
+        !f_staged.iter().any(|x| x["package"] == "pytest"),
+        "unstaged -c target must not leak dev package findings: {f_staged:?}"
+    );
+}
+
+#[test]
+fn uv_lock_transitive_extras_artifact_urls_and_unlocked_uv_dev_deps() {
+    let e = Env::new("py-uv-extras-artifacts");
+    e.vulns(
+        "PyPI",
+        &[
+            ("dev-extra-dep", "1.0.0", "PYSEC-dev-ex-0001", "HIGH"),
+            ("rt-extra-dep", "1.0.0", "PYSEC-rt-ex-0001", "HIGH"),
+        ],
+    );
+
+    // 1. Transitive `extra` edges + artifact URL checks (canonical vs non-standard/spoofed/non-string, max 1 D04/pkg).
+    let uv_lock = concat!(
+        "version = 1\n",
+        "[[package]]\nname = \"app\"\nversion = \"0.1.0\"\nsource = { editable = \".\" }\n",
+        "dependencies = [{ name = \"pkg-b\" }, { name = \"pkg-r\", extra = [\"rt-feat\"] }]\n",
+        "[package.dev-dependencies]\ndev = [{ name = \"pkg-b\", extra = [\"dev-feat\"] }, { name = \"rt-extra-dep\" }]\n",
+        "[[package]]\nname = \"pkg-b\"\nversion = \"1.0.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+        "sdist = { url = \"https://files.pythonhosted.org/packages/pkg_b-1.0.0.tar.gz\" }\n",
+        "wheels = [{ url = \"HTTPS://FILES.PYTHONHOSTED.ORG/packages/pkg_b-1.0.0-py3-none-any.whl\" }]\n",
+        "[package.optional-dependencies]\ndev-feat = [{ name = \"dev-extra-dep\" }]\n",
+        "[[package]]\nname = \"pkg-r\"\nversion = \"1.0.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+        "[package.optional-dependencies]\nrt-feat = [{ name = \"rt-extra-dep\" }]\n",
+        "[[package]]\nname = \"dev-extra-dep\"\nversion = \"1.0.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+        "[[package]]\nname = \"rt-extra-dep\"\nversion = \"1.0.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+        "[[package]]\nname = \"bad-sdist\"\nversion = \"1.0.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+        "sdist = { url = \"https://evil.example/bad_sdist-1.0.0.tar.gz\" }\n",
+        "[[package]]\nname = \"spoof-wheel\"\nversion = \"1.0.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+        "wheels = [{ url = \"https://files.pythonhosted.org.evil.example/a.whl\" }]\n",
+        "[[package]]\nname = \"nonstr-sdist\"\nversion = \"1.0.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n",
+        "sdist = { url = 42 }\n",
+        "[[package]]\nname = \"double-bad\"\nversion = \"1.0.0\"\nsource = { registry = \"https://private.example/simple\" }\n",
+        "sdist = { url = \"https://evil.example/double_bad-1.0.0.tar.gz\" }\n",
+    );
+    let f = e.check_file("uv.lock", uv_lock, 1);
+    assert_d01(&f, "dev-extra-dep", "dev", "observe");
+    assert_d01(&f, "rt-extra-dep", "runtime", "blocking");
+    assert_d04_packages(
+        &f,
+        &["bad-sdist", "double-bad", "nonstr-sdist", "spoof-wheel"],
+    );
+    assert_eq!(
+        f.iter()
+            .filter(|x| x["rule"] == "D04" && x["package"] == "double-bad")
+            .count(),
+        1,
+        "expected at most 1 D04 per uv.lock package: {f:?}"
+    );
+
+    // 2. Unlocked `[tool.uv].dev-dependencies` in pyproject.toml emits D03, cleared by uv.lock.
+    let uv_dev_pyproject =
+        "[project]\nname = \"uv-dev-only\"\n[tool.uv]\ndev-dependencies = [\"pytest>=8.0\"]\n";
+    let f_unlocked = e.check_file("pyproject.toml", uv_dev_pyproject, 1);
+    assert_d03_at(&f_unlocked, "unlocked-manifest", "pyproject.toml");
+    e.check_clean_files(&[
+        ("pyproject.toml", uv_dev_pyproject),
+        ("uv.lock", "version = 1\n"),
+    ]);
+}
+
+#[test]
+fn pipfile_invalid_or_remote_path_and_empty_file_fail_closed() {
+    let e = Env::new("py-pipfile-path-fail-closed");
+
+    // 1. Pipfile: remote path -> D04 + D03; empty/bool path & empty file -> D03; authentic local -> clean.
+    let f_remote = e.check_file(
+        "Pipfile",
+        "[packages]\nremote-p = { path = \"https://evil.example/a.whl\" }\n",
+        1,
+    );
+    assert_d04(&f_remote, "remote-p");
+    assert_d03_at(&f_remote, "unlocked-manifest", "Pipfile");
+
+    for invalid_pipfile in [
+        "[packages]\nempty-p = { path = \"\" }\n",
+        "[packages]\nbool-p = { path = true }\n",
+        "[packages]\nempty-f = { file = \"\" }\n",
+    ] {
+        let f_inv = e.check_file("Pipfile", invalid_pipfile, 1);
+        assert_d03_at(&f_inv, "unlocked-manifest", "Pipfile");
+    }
+    e.clean_cases(
+        "Pipfile",
+        &[
+            "[packages]\nlocal-ed = { path = \".\", editable = true }\nlocal-whl = { file = \"local/a.whl\" }\n",
+        ],
+    );
+
+    // 2. Pipfile.lock: remote path -> D04; empty/bool path & empty file without version -> D03; local -> clean.
+    let f_lock_remote = e.check_file(
+        "Pipfile.lock",
+        r#"{"_meta":{"sources":[]},"default":{"remote-p":{"path":"https://evil.example/a.whl"}},"develop":{}}"#,
+        1,
+    );
+    assert_d04(&f_lock_remote, "remote-p");
+    assert!(
+        !f_lock_remote.iter().any(|x| x["rule"] == "D03"),
+        "remote path in Pipfile.lock should emit D04 without spurious D03: {f_lock_remote:?}"
+    );
+
+    e.unparseable(
+        "Pipfile.lock",
+        &[],
+        &[
+            r#"{"_meta":{"sources":[]},"default":{"empty-p":{"path":""}},"develop":{}}"#,
+            r#"{"_meta":{"sources":[]},"default":{"bool-p":{"path":true}},"develop":{}}"#,
+            r#"{"_meta":{"sources":[]},"default":{"empty-f":{"file":""}},"develop":{}}"#,
+        ],
+    );
+    e.clean_cases(
+        "Pipfile.lock",
+        &[
+            r#"{"_meta":{"sources":[]},"default":{"local-ed":{"path":".","editable":true},"local-whl":{"file":"local/a.whl"}},"develop":{}}"#,
+        ],
+    );
+}
