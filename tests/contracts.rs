@@ -3868,3 +3868,105 @@ fn osv_detail_non_object_json_fails_closed_without_cache_poisoning() {
     assert_eq!(offline_findings[0]["severity"], "high");
     assert!(e.osv.requests().is_empty());
 }
+
+#[test]
+fn cargo_manifest_registries_patches_replaces_and_empty_lock_fields() {
+    let e = Env::new("cargo-reg-patch-replace");
+
+    // 1. Unlocked Cargo.toml with path+registry / path+registry-index is NOT treated as path-only:
+    // emits D03 unlocked-manifest and D04 for both hybrid entries.
+    let hybrid_findings = e.check_file(
+        "Cargo.toml",
+        "[package]\nname = \"hybrid\"\nversion = \"0.1.0\"\n\
+         [dependencies]\n\
+         hyb-reg = { path = \"../a\", registry = \"corp\" }\n\
+         hyb-idx = { path = \"../b\", registry-index = \"https://corp.example/index\" }\n",
+        1,
+    );
+    assert_d03_at(&hybrid_findings, "unlocked-manifest", "Cargo.toml");
+    assert_d04_packages(&hybrid_findings, &["hyb-idx", "hyb-reg"]);
+
+    // 2. Manifest registry/registry-index, [patch.*], [replace], canonical allowlist,
+    // local path exemptions, and deduplication against Cargo.lock.
+    let manifest_toml = "\
+[package]
+name = \"demo\"
+version = \"0.1.0\"
+
+[dependencies]
+std-reg = { version = \"1.0\", registry = \"crates-io\" }
+std-idx-git = { version = \"1.0\", registry-index = \"https://github.com/rust-lang/crates.io-index/\" }
+std-idx-sparse = { version = \"1.0\", registry-index = \"sparse+https://index.crates.io/\" }
+std-idx-https = { version = \"1.0\", registry-index = \"https://index.crates.io\" }
+priv-reg = { version = \"1.0\", registry = \"corp\" }
+bad-reg-type = { version = \"1.0\", registry = 123 }
+priv-idx = { version = \"1.0\", registry-index = \"https://corp.example/index\" }
+bad-idx-type = { version = \"1.0\", registry-index = true }
+git-patch = \"1.0\"
+
+[patch.crates-io]
+local-patch = { path = \"../local-patch\" }
+git-patch = { git = \"https://example.com/git-patch.git\" }
+alias-patch = { package = \"real-patch\", registry = \"corp\" }
+
+[replace]
+\"local-rep:0.1.0\" = { path = \"../local-rep\" }
+\"https://github.com/rust-lang/crates.io-index#rep-git:0.1.0\" = { git = \"https://example.com/rep.git\" }
+\"rep-reg:0.2.0\" = { registry-index = \"https://corp.example/index\" }
+";
+    let lock_toml = "\
+version = 3
+
+[[package]]
+name = \"git-patch\"
+version = \"1.0.0\"
+source = \"git+https://example.com/git-patch.git#deadbeef\"
+";
+    let reg_repo = make_repo(
+        "cargo-reg-patch",
+        &[("Cargo.toml", manifest_toml), ("Cargo.lock", lock_toml)],
+    );
+    let reg_findings = e.check(reg_repo.path(), 1);
+    let mut d04_pkgs: Vec<(&str, &str)> = reg_findings
+        .iter()
+        .filter(|f| f["rule"] == "D04")
+        .map(|f| {
+            (
+                f["package"].as_str().unwrap_or(""),
+                f["scope"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    d04_pkgs.sort_unstable();
+    assert_eq!(
+        d04_pkgs,
+        vec![
+            ("bad-idx-type", "runtime"),
+            ("bad-reg-type", "runtime"),
+            ("git-patch", "runtime"),
+            ("priv-idx", "runtime"),
+            ("priv-reg", "runtime"),
+            ("real-patch", "runtime"),
+            ("rep-git", "runtime"),
+            ("rep-reg", "runtime"),
+        ],
+        "unexpected D04 findings: {reg_findings:?}"
+    );
+
+    // 3. Cargo.lock packages with empty or whitespace-only name/version fail closed with D03.
+    e.osv.clear_requests();
+    e.unparseable(
+        "Cargo.lock",
+        &[("Cargo.toml", DEMO_CARGO_TOML)],
+        &[
+            "version = 3\n\n[[package]]\nname = \"\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            "version = 3\n\n[[package]]\nname = \"   \"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            "version = 3\n\n[[package]]\nname = \"serde\"\nversion = \"\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            "version = 3\n\n[[package]]\nname = \"serde\"\nversion = \" \\t \"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+        ],
+    );
+    assert!(
+        e.osv.requests().is_empty(),
+        "malformed Cargo.lock should not query OSV"
+    );
+}

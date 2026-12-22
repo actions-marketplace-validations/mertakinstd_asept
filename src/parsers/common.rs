@@ -47,6 +47,28 @@ pub(super) fn push_unlocked_d03(
     });
 }
 
+pub(super) fn push_non_standard_d04(
+    out: &mut ParsedSurface,
+    ecosystem: Ecosystem,
+    package: String,
+    version: Option<String>,
+    scope: Scope,
+    manifest_path: &str,
+    summary: String,
+) {
+    out.local_findings.push(LocalFinding {
+        rule: RuleId::D04,
+        ecosystem,
+        package,
+        version,
+        scope,
+        manifest_path: manifest_path.to_string(),
+        advisory: "non-standard-source".to_string(),
+        severity: Severity::High,
+        summary,
+    });
+}
+
 fn join_rel(dir: Option<&Path>, filename: &str) -> String {
     match dir {
         Some(d) if !d.as_os_str().is_empty() => {

@@ -1,6 +1,7 @@
-use crate::ir::{Dependency, Ecosystem, LocalFinding, RuleId, Scope, Severity};
+use crate::ir::{Dependency, Ecosystem, Scope};
 use crate::parsers::common::{
-    ParsedSurface, has_any_sibling_or_ancestor_file, push_unlocked_d03, push_unparseable_d03,
+    ParsedSurface, has_any_sibling_or_ancestor_file, push_non_standard_d04, push_unlocked_d03,
+    push_unparseable_d03,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -153,6 +154,10 @@ fn parse_cargo_manifests(
             }
         }
 
+        if emit_findings {
+            collect_patch_and_replace_d04(&doc, path, d04_seen, out);
+        }
+
         if emit_findings
             && has_external_deps
             && !has_any_sibling_or_ancestor_file(path, &["Cargo.lock"], files, tracked_paths)
@@ -232,6 +237,19 @@ fn parse_cargo_locks(
             );
             continue;
         }
+        if lock
+            .package
+            .iter()
+            .any(|p| p.name.trim().is_empty() || p.version.trim().is_empty())
+        {
+            push_unparseable_d03(
+                out,
+                Ecosystem::Cargo,
+                path,
+                format!("Malformed Cargo.lock ({path}): package has empty name or version"),
+            );
+            continue;
+        }
 
         let lock_dir = Path::new(path)
             .parent()
@@ -247,20 +265,16 @@ fn parse_cargo_locks(
             };
 
             let scope = scope_map.get(&idx).copied().unwrap_or(Scope::Runtime);
-            if !STANDARD_CRATES_IO_SOURCES.contains(&source_str)
-                && d04_seen.insert((pkg.name.clone(), scope))
-            {
-                out.local_findings.push(LocalFinding {
-                    rule: RuleId::D04,
-                    ecosystem: Ecosystem::Cargo,
-                    package: pkg.name.clone(),
-                    version: Some(pkg.version.clone()),
+            if !STANDARD_CRATES_IO_SOURCES.contains(&source_str) {
+                push_cargo_d04(
+                    d04_seen,
+                    out,
+                    pkg.name.clone(),
+                    Some(pkg.version.clone()),
                     scope,
-                    manifest_path: path.clone(),
-                    advisory: "non-standard-source".to_string(),
-                    severity: Severity::High,
-                    summary: format!("Non-standard Cargo source: {source_str}"),
-                });
+                    path,
+                    format!("Non-standard Cargo source: {source_str}"),
+                );
             }
 
             out.deps.push(Dependency {
@@ -336,29 +350,134 @@ fn collect_dep_table(
         }
 
         let is_path_only = val_table.is_some_and(|t| {
-            t.contains_key("path") && !t.contains_key("version") && !t.contains_key("git")
+            t.contains_key("path")
+                && !t.contains_key("version")
+                && !t.contains_key("git")
+                && !t.contains_key("registry")
+                && !t.contains_key("registry-index")
         });
         if !is_path_only {
             *has_external = true;
         }
 
         if let Some((d04_seen, out)) = emit_out.as_mut()
-            && let Some(git_url) = val_table
-                .and_then(|t| t.get("git"))
-                .and_then(|g| g.as_str())
-            && d04_seen.insert((pkg_name.clone(), scope))
+            && let Some(source) = val_table.and_then(non_standard_cargo_manifest_source)
         {
-            out.local_findings.push(LocalFinding {
-                rule: RuleId::D04,
-                ecosystem: Ecosystem::Cargo,
-                package: pkg_name,
-                version: None,
+            push_cargo_d04(
+                d04_seen,
+                out,
+                pkg_name,
+                None,
                 scope,
-                manifest_path: manifest_path.to_string(),
-                advisory: "non-standard-source".to_string(),
-                severity: Severity::High,
-                summary: format!("Git dependency in {manifest_path}: {git_url}"),
-            });
+                manifest_path,
+                format!("Non-standard Cargo source in {manifest_path}: {source}"),
+            );
+        }
+    }
+}
+
+fn is_canonical_crates_io_index(s: &str) -> bool {
+    matches!(
+        s.trim_end_matches('/'),
+        "https://github.com/rust-lang/crates.io-index"
+            | "https://index.crates.io"
+            | "sparse+https://index.crates.io"
+    )
+}
+
+fn non_standard_cargo_manifest_source(t: &toml::map::Map<String, toml::Value>) -> Option<String> {
+    let fmt_kv = |k: &str, v: &toml::Value| {
+        v.as_str()
+            .map_or_else(|| format!("{k}={v}"), |s| format!("{k}={s}"))
+    };
+    if let Some(git) = t.get("git") {
+        return Some(fmt_kv("git", git));
+    }
+    if let Some(reg) = t
+        .get("registry")
+        .filter(|v| v.as_str() != Some("crates-io"))
+    {
+        return Some(fmt_kv("registry", reg));
+    }
+    t.get("registry-index")
+        .filter(|v| !v.as_str().is_some_and(is_canonical_crates_io_index))
+        .map(|idx| fmt_kv("registry-index", idx))
+}
+
+fn push_cargo_d04(
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+    package: String,
+    version: Option<String>,
+    scope: Scope,
+    manifest_path: &str,
+    summary: String,
+) {
+    if d04_seen.insert((package.clone(), scope)) {
+        push_non_standard_d04(
+            out,
+            Ecosystem::Cargo,
+            package,
+            version,
+            scope,
+            manifest_path,
+            summary,
+        );
+    }
+}
+
+fn collect_patch_and_replace_d04(
+    doc: &toml::Value,
+    manifest_path: &str,
+    d04_seen: &mut HashSet<(String, Scope)>,
+    out: &mut ParsedSurface,
+) {
+    if let Some(patch_sources) = doc.get("patch").and_then(toml::Value::as_table) {
+        for entries in patch_sources.values().filter_map(toml::Value::as_table) {
+            for (key, val) in entries {
+                let Some(t) = val.as_table() else {
+                    continue;
+                };
+                if let Some(source) = non_standard_cargo_manifest_source(t) {
+                    let pkg_name = t
+                        .get("package")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or(key.as_str())
+                        .to_string();
+                    push_cargo_d04(
+                        d04_seen,
+                        out,
+                        pkg_name,
+                        None,
+                        Scope::Runtime,
+                        manifest_path,
+                        format!("Non-standard Cargo patch source in {manifest_path}: {source}"),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(replaces) = doc.get("replace").and_then(toml::Value::as_table) {
+        for (spec, val) in replaces {
+            let Some(t) = val.as_table() else {
+                continue;
+            };
+            if let Some(source) = non_standard_cargo_manifest_source(t) {
+                let after_hash = spec.rsplit_once('#').map_or(spec.as_str(), |(_, r)| r);
+                let pkg_name = after_hash
+                    .split_once(':')
+                    .map_or(after_hash, |(n, _)| n)
+                    .to_string();
+                push_cargo_d04(
+                    d04_seen,
+                    out,
+                    pkg_name,
+                    None,
+                    Scope::Runtime,
+                    manifest_path,
+                    format!("Non-standard Cargo replace source in {manifest_path}: {source}"),
+                );
+            }
         }
     }
 }
@@ -403,11 +522,7 @@ fn propagate_lock_scopes(
     ] {
         let mut queue = VecDeque::new();
         let mut try_visit = |idx: usize, queue: &mut VecDeque<usize>| {
-            if packages[idx].source.is_some()
-                && result
-                    .get(&idx)
-                    .is_none_or(|&prev| scope_rank(scope) > scope_rank(prev))
-            {
+            if packages[idx].source.is_some() && !result.contains_key(&idx) {
                 result.insert(idx, scope);
                 queue.push_back(idx);
             }
@@ -437,12 +552,4 @@ fn propagate_lock_scopes(
         }
     }
     result
-}
-
-const fn scope_rank(scope: Scope) -> u8 {
-    match scope {
-        Scope::Runtime | Scope::Ci => 3,
-        Scope::Build => 2,
-        Scope::Dev => 1,
-    }
 }
