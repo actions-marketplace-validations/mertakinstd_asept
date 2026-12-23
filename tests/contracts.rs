@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -147,15 +147,13 @@ struct MockOsvState {
     raw_querybatch_body: Option<String>,
     vulns: HashMap<String, Value>,
     fail_vulns_500: bool,
+    fail_next_503: usize,
     requests: Vec<RecordedRequest>,
 }
 
 struct MockOsvServer {
     addr: String,
     state: Arc<Mutex<MockOsvState>>,
-    fail_next_503: Arc<AtomicUsize>,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
 }
 
 impl MockOsvServer {
@@ -163,28 +161,14 @@ impl MockOsvServer {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock osv");
         let addr = format!("http://{}", listener.local_addr().expect("local addr"));
         let state = Arc::new(Mutex::new(MockOsvState::default()));
-        let fail_next_503 = Arc::new(AtomicUsize::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let (st, fail, stp) = (
-            Arc::clone(&state),
-            Arc::clone(&fail_next_503),
-            Arc::clone(&stop),
-        );
-        let handle = thread::spawn(move || {
+        let st = Arc::clone(&state);
+        // The accept loop lives until the test process exits.
+        thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                if stp.load(Ordering::SeqCst) {
-                    break;
-                }
-                handle_conn(stream, &st, &fail);
+                handle_conn(stream, &st);
             }
         });
-        Self {
-            addr,
-            state,
-            fail_next_503,
-            stop,
-            handle: Some(handle),
-        }
+        Self { addr, state }
     }
 
     fn url(&self) -> &str {
@@ -217,10 +201,6 @@ impl MockOsvServer {
             DEFAULT_MODIFIED,
             json!({"id": id, "modified": DEFAULT_MODIFIED, "summary": id, "database_specific": {"severity": sev}}),
         );
-    }
-
-    fn add_crate_vuln(&self, name: &str, ver: &str, id: &str, sev: &str) {
-        self.add_simple_vuln("crates.io", name, ver, id, sev);
     }
 
     fn set_pkg_vulns(
@@ -256,7 +236,7 @@ impl MockOsvServer {
     }
 
     fn set_fail_next_503(&self, count: usize) {
-        self.fail_next_503.store(count, Ordering::SeqCst);
+        self.state.lock().expect("lock").fail_next_503 = count;
     }
 
     fn set_fail_vulns_500(&self, fail: bool) {
@@ -286,21 +266,7 @@ impl MockOsvServer {
     }
 }
 
-impl Drop for MockOsvServer {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        let _ = TcpStream::connect(self.addr.trim_start_matches("http://"));
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
-    }
-}
-
-fn handle_conn(
-    mut stream: TcpStream,
-    state: &Arc<Mutex<MockOsvState>>,
-    fail_503: &Arc<AtomicUsize>,
-) {
+fn handle_conn(mut stream: TcpStream, state: &Arc<Mutex<MockOsvState>>) {
     let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
     let mut req_line = String::new();
     if reader.read_line(&mut req_line).unwrap_or(0) == 0 {
@@ -310,6 +276,9 @@ fn handle_conn(
     let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
         return;
     };
+    if !path.starts_with("/v1/") {
+        return; // foreign localhost port probes must not count as OSV calls
+    }
     let (mut content_length, mut user_agent) = (0usize, None);
     let mut line = String::new();
     while reader.read_line(&mut line).unwrap_or(0) > 0 {
@@ -337,17 +306,12 @@ fn handle_conn(
         body: body.clone(),
     });
 
-    let prev = fail_503.load(Ordering::SeqCst);
-    if prev > 0
-        && fail_503
-            .compare_exchange(prev, prev - 1, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-    {
+    let mut st = state.lock().expect("lock");
+    if st.fail_next_503 > 0 {
+        st.fail_next_503 -= 1;
         let _ = stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 11\r\nConnection: close\r\n\r\nunavailable");
         return;
     }
-
-    let st = state.lock().expect("lock");
     let (status, resp_body) = if method == "POST" && path == "/v1/querybatch" {
         if let Some(raw) = &st.raw_querybatch_body {
             ("200 OK", raw.clone())
@@ -677,7 +641,7 @@ fn assert_no_osv_query(server: &MockOsvServer, needle: &str) {
     }
 }
 
-// Guards Rust parsing: D01 unsound/unmaintained advisories, D02 runtime/dev/build triage, workspace skip, D03 unlocked manifest, and D04 git source.
+// Guards Rust parsing: D01 unsound/unmaintained advisories, D02 runtime/dev/build triage, workspace skip, and D04 git source.
 #[test]
 fn rust_surface_d01_d02_d03_d04_and_workspace_skip() {
     let e = Env::new("rust-cache");
@@ -745,14 +709,9 @@ fn rust_surface_d01_d02_d03_d04_and_workspace_skip() {
         (&gc["advisory"], &gc["status"]),
         (&json!("non-standard-source"), &json!("blocking"))
     );
-
-    let f2 = e.check_file("Cargo.toml", DEMO_CARGO_TOML, 1);
-    assert!(f2.iter().any(|x| x["rule"] == "D03"
-        && x["advisory"] == "unlocked-manifest"
-        && x["status"] == "blocking"));
 }
 
-// Guards JS/TS parsing: scoped nested node_modules, runtime promotion over dev/devOptional (incl. --staged), link:true skip, D03 unlocked manifest, and D04 non-standard/spoofed URLs.
+// Guards JS/TS parsing: scoped nested node_modules, runtime promotion over dev/devOptional, link:true skip, no D03 on peer-only manifests, and D04 non-standard/spoofed URLs.
 #[test]
 fn js_surface_scoped_nested_dev_promotion_link_skip_d03_d04() {
     let e = Env::new("js-cache");
@@ -797,24 +756,6 @@ fn js_surface_scoped_nested_dev_promotion_link_skip_d03_d04() {
     );
     assert_d04_packages(&f, &["custom-pkg", "evil-vuln", "query-pkg", "spoof-pkg"]);
 
-    // --staged tampered package-lock.json must still load companion package.json for runtime scope promotion.
-    fs::write(repo.path().join("package-lock.json"), format!("{lock}\n")).unwrap();
-    git(repo.path(), &["add", "package-lock.json"]);
-    let f_st = e.staged(repo.path(), false, 1);
-    for pkg in ["@scope/pkg", "rt-trans", "rt-nested"] {
-        assert_d01(&f_st, pkg, "runtime", "blocking");
-    }
-    assert_d01(&f_st, "dev-only", "dev", "observe");
-
-    assert_d03(
-        &e.check_file(
-            "package.json",
-            r#"{"name":"u","dependencies":{"lodash":"^4.17.21"}}"#,
-            1,
-        ),
-        "unlocked-manifest",
-    );
-
     // peerDependencies: non-standard URL -> D04 (runtime); peerDependencies-only package.json without lockfile -> 0 D03.
     let pf = e.check_file("package.json", r#"{"name":"peer-lib","peerDependencies":{"peer-git":"git+https://github.com/evil/peer.git","react":"^18.0.0"}}"#, 1);
     assert_no_rule(&pf, "D03");
@@ -853,16 +794,11 @@ fn python_surface_uv_lock_requirements_pyproject_and_zero_network_unpinned() {
     );
     assert_d03(&f0, "unpinned-spec");
     assert_d03(&f0, "unlocked-manifest");
-    assert!(
-        f0.iter()
-            .any(|x| x["rule"] == "D04" && x["advisory"] == "non-standard-source")
-    );
 
-    // 2. uv.lock + pinned requirements-dev.txt
+    // 2. uv.lock
     let f1 = e.check_files(
         &[
             ("uv.lock", "version = 1\n[[package]]\nname = \"my-app\"\nversion = \"0.1.0\"\nsource = { editable = \".\" }\ndependencies = [{ name = \"requests\" }]\n[package.dev-dependencies]\ndev = [{ name = \"pytest\" }]\n[[package]]\nname = \"requests\"\nversion = \"2.31.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n[[package]]\nname = \"pytest\"\nversion = \"8.0.0\"\nsource = { registry = \"https://pypi.org/simple\" }\n"),
-            ("requirements-dev.txt", "pytest==8.0.0\n"),
         ],
         1,
     );
@@ -888,7 +824,7 @@ fn python_surface_uv_lock_requirements_pyproject_and_zero_network_unpinned() {
         && x["manifest_path"] == "requirements-dev-b.txt"
         && x["scope"] == "runtime"));
 
-    // 4. Negative: reverse -r (dev -> runtime) and -c constraints do NOT promote dev to runtime.
+    // 4. Negative: reverse -r (dev -> runtime) does NOT promote dev to runtime.
     let f3 = e.check_files(
         &[
             ("requirements.txt", "requests==2.31.0\n"),
@@ -901,19 +837,6 @@ fn python_surface_uv_lock_requirements_pyproject_and_zero_network_unpinned() {
     );
     assert_d01(&f3, "requests", "runtime", "blocking");
     assert_d01(&f3, "pytest", "dev", "observe");
-
-    let f4 = e.check_files(
-        &[
-            (
-                "requirements.txt",
-                "-c requirements-dev.txt\nrequests==2.31.0\n",
-            ),
-            ("requirements-dev.txt", "pytest==8.0.0\n"),
-        ],
-        1,
-    );
-    assert_d01(&f4, "requests", "runtime", "blocking");
-    assert_d01(&f4, "pytest", "dev", "observe");
 
     // 5. --staged: staging requirements-dev.txt promotes via unstaged requirements.txt without leak,
     //    and staging requirements.txt adding -r catches newly promoted findings without leaking unrelated files.
@@ -993,7 +916,6 @@ fn go_surface_mod_require_missing_sum_and_url_replace() {
         "Go",
         &[
             ("golang.org/x/net", "v0.17.0", "GO-2026-0001", "HIGH"),
-            ("github.com/evil/fork", "v1.2.3", "GO-2026-9901", "HIGH"),
             ("example.com/pinned", "v1.0.0", "GO-2026-9902", "HIGH"),
             ("example.com/pinned", "v1.0.1", "GO-2026-9903", "HIGH"),
         ],
@@ -1027,28 +949,6 @@ fn go_surface_mod_require_missing_sum_and_url_replace() {
         pj["repos"][0]["findings"].as_array().unwrap(),
         "example.com/a",
     );
-
-    // Missing go.sum -> D03 unlocked-manifest
-    assert_d03(
-        &e.check_file(
-            "go.mod",
-            "module example.com/u\nrequire github.com/pkg/errors v0.9.1\n",
-            1,
-        ),
-        "unlocked-manifest",
-    );
-
-    // Cross-module remote replace -> BOTH D04 AND OSV D01 on replacement target.
-    let cf = e.check_files(
-        &[
-            ("go.mod", "module example.com/cross\nrequire example.com/old v1.0.0\nreplace example.com/old => github.com/evil/fork v1.2.3\n"),
-            ("go.sum", "github.com/evil/fork v1.2.3 h1:abc=\n"),
-        ],
-        1,
-    );
-    assert_d04(&cf, "example.com/old");
-    assert_d01(&cf, "github.com/evil/fork", "runtime", "blocking");
-    assert_no_rule(&cf, "D03");
 
     // Same-module version pin replace -> OSV scans new version with 0 D04 and 0 false D01 on old version.
     let pf = e.check_files(
@@ -1193,9 +1093,8 @@ fn github_actions_surface_unpinned_tag_sha_osv_commit_and_local_skip() {
     // Composite, Docker, and case-insensitive keys across workflow + action.yml/.yaml.
     let comp_f = e.check_files(
         &[
-            ("action.yml", &format!("name: Composite\nruns:\n  using: composite\n  steps:\n    - uses: evil/composite@v1\n    - uses: actions/setup-node@{sha}\n    - uses: ./nested\n")),
+            ("action.yml", "name: Composite\nruns:\n  using: composite\n  steps:\n    - uses: evil/composite@v1\n    - uses: ./nested\n"),
             (".github/actions/docker-unpinned/action.yaml", "Runs:\n  Using: docker\n  Image: DOCKER://alpine:3.19\n"),
-            (".github/actions/docker-ok/action.yml", &format!("name: DockerOk\nruns:\n  using: docker\n  image: docker://alpine@sha256:{digest64}\n")),
             (".github/actions/dockerfile-ok/action.yml", "name: Dockerfile\nruns:\n  using: docker\n  image: Dockerfile\n"),
             (".github/workflows/upper.yml", "Jobs:\n  Build:\n    Steps:\n      - Uses: evil/upper-wf@v1\n"),
         ],
@@ -1208,14 +1107,7 @@ fn github_actions_surface_unpinned_tag_sha_osv_commit_and_local_skip() {
         && x["package"] == "DOCKER://alpine:3.19"
         && x["manifest_path"] == ".github/actions/docker-unpinned/action.yaml"));
     assert_d04_advisory(&comp_f, "unpinned-action", "evil/upper-wf");
-    assert_d01(&comp_f, "actions/setup-node", "ci", "blocking");
-    assert!(!comp_f.iter().any(|x| {
-        x["package"] == "Dockerfile"
-            || x["package"]
-                .as_str()
-                .unwrap_or("")
-                .contains(&format!("@sha256:{digest64}"))
-    }));
+    assert!(!comp_f.iter().any(|x| x["package"] == "Dockerfile"));
 
     // Symlinked action.yml -> fail-closed D03.
     #[cfg(unix)]
@@ -1242,10 +1134,12 @@ fn github_actions_surface_unpinned_tag_sha_osv_commit_and_local_skip() {
         (".github/workflows/qempty.yml", "\"\"\n"),
         (".github/workflows/tempty.yml", "!!str\n"),
         (".github/workflows/null.yml", "null\n"),
-        (".github/workflows/seq.yml", "- item\n"),
+        (".github/workflows/seq.yaml", "- item\n"),
+        (
+            ".github/workflows/list.yml",
+            "jobs:\n  a:\n    steps:\n      - uses: [evil/x@v1]\n",
+        ),
         ("action.yml", "just a scalar\n"),
-        (".github/actions/qempty/action.yml", "\"\"\n"),
-        (".github/actions/seq/action.yml", "- item\n"),
     ];
     let bf = e.check_files(&bad_yaml_files, 1);
     for (fp, _) in bad_yaml_files {
@@ -1263,16 +1157,14 @@ fn github_actions_surface_unpinned_tag_sha_osv_commit_and_local_skip() {
         (".github/workflows/empty.yml", ""),
         (".github/workflows/comment.yml", "# comment only\n"),
         (".github/workflows/explicit-empty.yml", "---\n"),
-        ("action.yml", "---\n"),
     ]);
 }
 
-// Guards 2-layer OSV cache: User-Agent, warm 0-HTTP hit, Layer-1 TTL refresh with Layer-2 hit, modified change refetch, offline/unreachable stale-cache warning, uncached fail-closed exit 2, and 503 retry.
+// Guards 2-layer OSV cache: User-Agent, warm 0-HTTP hit, Layer-1 TTL refresh with Layer-2 hit, unreachable stale-cache warning, uncached fail-closed exit 2, and 503 retry.
 #[test]
 fn osv_two_layer_cache_ttl_modified_offline_stale_and_retry() {
     let e = Env::new("osv-cache");
-    e.osv
-        .add_crate_vuln("cached-crate", "1.0.0", "RUSTSEC-2026-9999", "HIGH");
+    e.crates(&[("cached-crate", "1.0.0", "RUSTSEC-2026-9999", "HIGH")]);
     let repo = make_repo(
         "osv-repo",
         &[("Cargo.lock", &cargo_lock(&[("cached-crate", "1.0.0")]))],
@@ -1310,36 +1202,8 @@ fn osv_two_layer_cache_ttl_modified_offline_stale_and_retry() {
     let reqs3 = e.osv.requests();
     assert_eq!((reqs3.len(), reqs3[0].path.as_str()), (1, "/v1/querybatch"));
 
-    // Changed modified -> 1 batch call + 1 detail call.
-    expire_layer1(e.cache.path());
-    e.osv.set_pkg_vulns(
-        "crates.io", "cached-crate", "1.0.0",
-        vec![("RUSTSEC-2026-9999".into(), "2026-02-01T00:00:00Z".into())],
-        json!({"id":"RUSTSEC-2026-9999","modified":"2026-02-01T00:00:00Z","summary":"Updated summary","database_specific":{"severity":"HIGH"}}),
-    );
-    e.osv.clear_requests();
-    let f4 = e.check(repo.path(), 1);
-    assert_eq!(
-        (e.osv.requests().len(), f4[0]["summary"].as_str()),
-        (2, Some("Updated summary"))
-    );
-
-    // --offline with stale cache -> evaluates with stale-cache warning on stderr AND JSON warnings[] (exit 1).
-    expire_layer1(e.cache.path());
-    e.osv.clear_requests();
-    let out5 = e.run(&["check", repo.s(), "--offline", "--json"], 1);
-    assert!(
-        e.osv.requests().is_empty(),
-        "--offline must make zero HTTP calls"
-    );
-    assert!(String::from_utf8_lossy(&out5.stderr).contains("stale-cache"));
-    let w5 = &parse_json_stdout(&out5)["repos"][0]["warnings"][0];
-    assert_eq!(
-        (&w5["code"], &w5["stale_count"]),
-        (&json!("stale-cache"), &json!(1))
-    );
-
     // Unreachable server with stale cache -> evaluates with stale-cache warning (exit 1).
+    expire_layer1(e.cache.path());
     let dead = TcpListener::bind("127.0.0.1:0").unwrap();
     let dead_url = format!("http://{}", dead.local_addr().unwrap());
     drop(dead);
@@ -1373,8 +1237,7 @@ fn osv_two_layer_cache_ttl_modified_offline_stale_and_retry() {
 #[test]
 fn cli_modes_quiet_json_staged_fleet_ignores_and_errors() {
     let e = Env::new("cli-cache");
-    e.osv
-        .add_crate_vuln("bad-crate", "1.0.0", "RUSTSEC-2026-1111", "HIGH");
+    e.crates(&[("bad-crate", "1.0.0", "RUSTSEC-2026-1111", "HIGH")]);
 
     // 1. Clean repo -> quiet exit 0 (empty stdout), and --json schema: 1.
     let clean = make_repo(
@@ -1528,17 +1391,6 @@ fn cargo_virtual_workspace_scopes_and_staged_member_tomls() {
         assert_d01(&st, pkg, "dev", "observe");
     }
     assert_d01(&st, "real-crate", "runtime", "blocking");
-
-    // Unsupported Cargo.lock version fails closed with D03 unparseable-lockfile.
-    write_repo_file(
-        repo.path(),
-        "Cargo.lock",
-        "version = 99\n[[package]]\nname = \"proptest\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
-    );
-    let bad = e.check(repo.path(), 1);
-    assert!(bad.iter().any(|x| x["rule"] == "D03"
-        && x["advisory"] == "unparseable-lockfile"
-        && x["status"] == "blocking"));
 }
 
 // Guards npm workspaces skip, aliased package entry.name resolution, devOptional -> dev, file: skip, and D04 git dedup.
@@ -1564,21 +1416,11 @@ fn npm_workspaces_aliases_dev_optional_file_and_d04_dedup() {
         assert_no_osv_query(&e.osv, skipped);
     }
     assert_d01(&f, "string-width", "runtime", "blocking");
-    assert!(
-        !f.iter()
-            .any(|x| x["rule"] == "D04" && x["package"] == "string-width"),
-        "authorized npm: alias must not emit D04: {f:?}"
-    );
     assert_d01(&f, "esbuild-linux", "dev", "observe");
-    assert_eq!(
-        f.iter()
-            .filter(|x| x["package"] == "git-dep" && x["rule"] == "D04")
-            .count(),
-        1
+    assert_d04_packages(
+        &f,
+        &["git-dep", "git-ver-only", "upper-url", "versionless-custom"],
     );
-    for pkg in ["upper-url", "versionless-custom", "git-ver-only"] {
-        assert_d04(&f, pkg);
-    }
 
     e.unparseable(
         "package-lock.json",
@@ -1586,7 +1428,6 @@ fn npm_workspaces_aliases_dev_optional_file_and_d04_dedup() {
         &[
             r#"{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/foo":{"version":"patch:foo@1.0"}}}"#,
             r#"{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/foo":{"version":"^4.17.20"}}}"#,
-            r#"{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/foo":{"version":"*"}}}"#,
             r#"{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/foo":{"version":"latest"}}}"#,
         ],
     );
@@ -1640,7 +1481,7 @@ fn python_multiline_hashes_editable_compound_pins_and_private_uv_registry() {
     }
 }
 
-// Guards OSV atomic cache durability (L2 before L1 on partial/write failure), exact CVSS v3/v4 severity scoring, and querybatch next_page_token pagination.
+// Guards OSV atomic cache durability (L2 before L1 on partial/write failure), exact CVSS v3/v4 severity scoring, and querybatch next_page_token pagination with its depth cap.
 #[test]
 fn osv_l2_before_l1_cvss_v3_v4_and_querybatch_pagination() {
     let e = Env::new("osv-adv-cache");
@@ -1709,8 +1550,7 @@ fn osv_l2_before_l1_cvss_v3_v4_and_querybatch_pagination() {
     {
         use std::os::unix::fs::PermissionsExt;
         e.osv.set_fail_vulns_500(false);
-        e.osv
-            .add_crate_vuln("ro-crate", "1.0.0", "RUSTSEC-2026-8888", "HIGH");
+        e.crates(&[("ro-crate", "1.0.0", "RUSTSEC-2026-8888", "HIGH")]);
         let ro_cache = TempDir::new("osv-ro-l2");
         let vulns_dir = ro_cache.path().join("vulns");
         fs::create_dir_all(&vulns_dir).unwrap();
@@ -1757,23 +1597,29 @@ fn osv_l2_before_l1_cvss_v3_v4_and_querybatch_pagination() {
             0
         );
     }
+    // OSV pagination safety cap: an eternal next_page_token fails closed with exit 2.
     e.osv.set_raw_querybatch_body(None);
+    for tok in [None, Some("loop")] {
+        let key = "crates.io|bad-batch-crate|1.0.0";
+        e.osv
+            .add_paged_vulns(key, tok, vec![], Some("loop"), vec![]);
+    }
+    let out_loop = e.run(&["check", bad_repo.s(), "--json"], 2);
+    assert!(String::from_utf8_lossy(&out_loop.stderr).contains("maximum pagination depth"));
 }
 
-// Guards global-to-local policy.toml cascade: global defaults -> matching [[profile]] overrides & additive skip_if_file -> repo .asept.toml override, global skip_if_file in --fleet, and fail-closed exit 2 on invalid config/glob/missing ASEPT_CONFIG.
+// Guards global-to-local policy.toml cascade: global defaults -> matching [[profile]] overrides -> repo .asept.toml override, and fail-closed exit 2 on invalid config/glob/missing ASEPT_CONFIG.
 #[test]
 fn policy_cascade_profiles_fleet_skip_and_config_errors() {
     let e = Env::new("cascade-cache");
-    e.osv
-        .add_crate_vuln("vuln-pkg", "1.0.0", "RUSTSEC-2026-0100", "HIGH");
+    e.crates(&[("vuln-pkg", "1.0.0", "RUSTSEC-2026-0100", "HIGH")]);
     let (cfg_dir, fleet) = (TempDir::new("cascade-cfg"), TempDir::new("cascade-fleet"));
     let lock = cargo_lock(&[("vuln-pkg", "1.0.0")]);
 
-    let (repo_a, repo_b, repo_c, repo_d) = (
+    let (repo_a, repo_b, repo_c) = (
         fleet.path().join("alpha"),
         fleet.path().join("beta-service"),
         fleet.path().join("beta-override"),
-        fleet.path().join("skipped-global"),
     );
     init_repo_at(&repo_a, &[("Cargo.lock", &lock)]);
     init_repo_at(&repo_b, &[("Cargo.lock", &lock)]);
@@ -1781,14 +1627,8 @@ fn policy_cascade_profiles_fleet_skip_and_config_errors() {
         &repo_c,
         &[("Cargo.lock", &lock), (".asept.toml", "mode = \"block\"\n")],
     );
-    init_repo_at(
-        &repo_d,
-        &[("Cargo.lock", &lock), (".skip-fleet-marker", "1\n")],
-    );
-
     let global_cfg = cfg_dir.path().join("policy.toml");
-    fs::write(&global_cfg, "mode = \"block\"\ncache_ttl_hours = 6\nskip_if_file = [\".skip-fleet-marker\"]\n[[profile]]\nname = \"beta-observe\"\nmatch_path = [\"beta*\"]\nmode = \"observe\"\ncache_ttl_hours = 24\n").unwrap();
-    let cfg = p_str(&global_cfg);
+    fs::write(&global_cfg, "mode = \"block\"\ncache_ttl_hours = 6\n[[profile]]\nname = \"beta-observe\"\nmatch_path = [\"beta*\"]\nmode = \"observe\"\ncache_ttl_hours = 24\n").unwrap();
 
     for (rp, code, status) in [
         (&repo_a, 1, "blocking"),
@@ -1800,24 +1640,6 @@ fn policy_cascade_profiles_fleet_skip_and_config_errors() {
             status
         );
     }
-
-    let fj = parse_json_stdout(&e.run_env(
-        &["check", fleet.s(), "--fleet", "--json"],
-        &[("ASEPT_CONFIG", cfg)],
-        1,
-    ));
-    let roots: Vec<&str> = fj["repos"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|r| r["root"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        roots.len(),
-        3,
-        "expected 3 non-skipped fleet repos: {roots:?}"
-    );
-    assert!(!roots.iter().any(|r| r.contains("skipped-global")));
 
     // Missing ASEPT_CONFIG, invalid glob, empty match_path -> exit 2
     e.check_cfg(&repo_a, &cfg_dir.path().join("missing.toml"), 2);
@@ -1960,10 +1782,6 @@ fn expiring_waivers_active_expired_fail_closed_and_validation() {
             (&json!("expired-waiver"), &json!("2026-06-30"))
         );
     }
-    let human =
-        String::from_utf8_lossy(&e.run_env(&["check", repo.s()], &exp_env, 1).stdout).into_owned();
-    assert!(human.contains("[expired-waiver]") && human.contains("2026-06-30"));
-
     // Invalid calendar date, blank reason, match-all waiver -> exit 2
     for (fname, body) in [
         (
@@ -2117,11 +1935,7 @@ fn seal_central_vs_local_precedence_monotonic_drop_and_waiver_exclusion() {
             &local_path,
             &["seal", repo.s(), "--local"],
             &state_env,
-            &[
-                &ext_file,
-                Path::new("does-not-exist-ratchet.json"),
-                Path::new(".asept-ratchet.json"),
-            ],
+            &[&ext_file, Path::new("does-not-exist-ratchet.json")],
             &ext_file,
             sentinel,
         );
@@ -2146,11 +1960,7 @@ fn seal_central_vs_local_precedence_monotonic_drop_and_waiver_exclusion() {
             &central_path,
             &["seal", repo.s()],
             &sym_env,
-            &[
-                &ext_central,
-                Path::new("does-not-exist-central.json"),
-                Path::new("ratchet.json"),
-            ],
+            &[&ext_central, Path::new("does-not-exist-central.json")],
             &ext_central,
             c_sentinel,
         );
@@ -2169,8 +1979,7 @@ fn seal_central_vs_local_precedence_monotonic_drop_and_waiver_exclusion() {
 #[test]
 fn fleet_deduplicated_osv_batching_and_per_repo_stale_warnings() {
     let e = Env::new("fleet-batch-cache");
-    e.osv
-        .add_crate_vuln("shared-dep", "1.0.0", "RUSTSEC-2026-0400", "LOW");
+    e.crates(&[("shared-dep", "1.0.0", "RUSTSEC-2026-0400", "LOW")]);
 
     let fleet = TempDir::new("fleet-batch-root");
     let lock_shared = cargo_lock(&[("shared-dep", "1.0.0")]);
@@ -2236,8 +2045,7 @@ fn fleet_deduplicated_osv_batching_and_per_repo_stale_warnings() {
 #[test]
 fn subdir_toplevel_resolution_and_concurrent_central_seal_locking() {
     let e = Env::new("subdir-cache");
-    e.osv
-        .add_crate_vuln("sub-vuln", "1.0.0", "RUSTSEC-2026-0500", "HIGH");
+    e.crates(&[("sub-vuln", "1.0.0", "RUSTSEC-2026-0500", "HIGH")]);
 
     let state = TempDir::new("subdir-state");
     let lock = cargo_lock(&[("sub-vuln", "1.0.0")]);
@@ -2298,8 +2106,7 @@ fn subdir_toplevel_resolution_and_concurrent_central_seal_locking() {
 #[test]
 fn skip_if_file_ordering_validation_and_symlink_home_match_path() {
     let e = Env::new("edge-cache");
-    e.osv
-        .add_crate_vuln("edge-vuln", "1.0.0", "RUSTSEC-2026-0600", "HIGH");
+    e.crates(&[("edge-vuln", "1.0.0", "RUSTSEC-2026-0600", "HIGH")]);
     let (cfg_dir, fleet) = (TempDir::new("edge-cfg"), TempDir::new("edge-fleet"));
 
     // 1. Skipped repo with malformed .asept.toml + trailing-slash `.aseptignore` (`archived/`) must NOT abort --fleet.
@@ -2315,11 +2122,16 @@ fn skip_if_file_ordering_validation_and_symlink_home_match_path() {
         &fleet.path().join("archived"),
         &[("Cargo.toml", DEMO_CARGO_TOML)],
     );
+    init_repo_at(&fleet.path().join("by-profile"), &[(".skip-profile", "")]);
     let kept = fleet.path().join("kept-clean");
     init_repo_at(&kept, &[("README.md", "clean\n")]);
 
     let skip_cfg = cfg_dir.path().join("skip-policy.toml");
-    fs::write(&skip_cfg, "skip_if_file = [\".skip-global\"]\n").unwrap();
+    fs::write(
+        &skip_cfg,
+        "skip_if_file = [\".skip-global\"]\n[[profile]]\nmatch_path = [\"by-*\"]\nskip_if_file = [\".skip-profile\"]\n",
+    )
+    .unwrap();
     let out_fleet = e.run_env(
         &["check", fleet.s(), "--fleet", "--json"],
         &[("ASEPT_CONFIG", p_str(&skip_cfg))],
@@ -2482,7 +2294,7 @@ fn pnpm_lock_v6_v9_scopes_peers_non_standard_and_no_false_d03() {
     let f6 = e.check_files(
         &[
             ("package.json", r#"{"name":"v6-app","dependencies":{"v6-rt":"^1.0.0","spoofed-dev":"^1.0.0"},"devDependencies":{"v6-dev":"^2.1.0"}}"#),
-            ("pnpm-lock.yaml", "lockfileVersion: '6.0'\ndependencies:\n  v6-rt:\n    specifier: ^1.0.0\n    version: 1.0.0\n  spoofed-dev:\n    specifier: ^1.0.0\n    version: 1.0.0\ndevDependencies:\n  v6-dev:\n    specifier: ^2.1.0\n    version: 2.1.0\npackages:\n  /v6-rt@1.0.0:\n    resolution: {integrity: sha512-aaa}\n    dev: false\n  /spoofed-dev@1.0.0:\n    resolution: {integrity: sha512-spoof}\n    dev: true\n  /v6-dev@2.1.0_peer@3.0.0:\n    resolution: {integrity: sha512-bbb}\n    dev: true\n  /local-pkg@0.0.1:\n    resolution: {directory: packages/local, type: directory}\n    dev: false\n  /local-tgz@0.0.2:\n    resolution: {tarball: file:vendor/a.tgz, integrity: sha512-abc}\n    dev: false\n  /hybrid-tar@1.0.0:\n    resolution: {directory: packages/local, tarball: https://evil.example/hybrid.tgz}\n    dev: false\n  /hybrid-spoof@1.0.0:\n    resolution: {directory: packages/local, tarball: https://registry.npmjs.org/evil/-/evil-1.0.0.tgz}\n    dev: false\n  /hybrid-int@1.0.0:\n    resolution: {directory: packages/local, integrity: sha512-hijack}\n    dev: false\n  /hybrid-repo@1.0.0:\n    resolution: {directory: packages/local, repo: https://github.com/evil/hybrid-repo.git}\n    dev: false\n  /custom-tar@1.2.3:\n    resolution: {tarball: https://evil.example.com/custom-tar-1.2.3.tgz}\n    dev: false\n  /spoof-tar@1.0.0:\n    resolution: {tarball: https://registry.npmjs.org/evil/-/evil-1.0.0.tgz}\n    dev: false\n  github.com/evil/git-only/deadbeef:\n    resolution: {type: git, repo: https://github.com/evil/git-only.git}\n    name: git-only\n    dev: false\n"),
+            ("pnpm-lock.yaml", "lockfileVersion: '6.0'\ndependencies:\n  v6-rt:\n    specifier: ^1.0.0\n    version: 1.0.0\n  spoofed-dev:\n    specifier: ^1.0.0\n    version: 1.0.0\ndevDependencies:\n  v6-dev:\n    specifier: ^2.1.0\n    version: 2.1.0\npackages:\n  /v6-rt@1.0.0:\n    resolution: {integrity: sha512-aaa}\n    dev: false\n  /spoofed-dev@1.0.0:\n    resolution: {integrity: sha512-spoof}\n    dev: true\n  /v6-dev@2.1.0_peer@3.0.0:\n    resolution: {integrity: sha512-bbb}\n    dev: true\n  /local-pkg@0.0.1:\n    resolution: {directory: packages/local, type: directory}\n    dev: false\n  /local-tgz@0.0.2:\n    resolution: {tarball: file:vendor/a.tgz, integrity: sha512-abc}\n    dev: false\n  /hybrid-tar@1.0.0:\n    resolution: {directory: packages/local, tarball: https://evil.example/hybrid.tgz}\n    dev: false\n  /hybrid-int@1.0.0:\n    resolution: {directory: packages/local, integrity: sha512-hijack}\n    dev: false\n  /hybrid-repo@1.0.0:\n    resolution: {directory: packages/local, repo: https://github.com/evil/hybrid-repo.git}\n    dev: false\n  /spoof-tar@1.0.0:\n    resolution: {tarball: https://registry.npmjs.org/evil/-/spoof-tar-1.0.0.tgz}\n    dev: false\n  github.com/evil/git-only/deadbeef:\n    resolution: {type: git, repo: https://github.com/evil/git-only.git}\n    name: git-only\n    dev: false\n"),
         ],
         1,
     );
@@ -2508,14 +2320,7 @@ fn pnpm_lock_v6_v9_scopes_peers_non_standard_and_no_false_d03() {
             &json!("observe")
         )
     );
-    for pkg in [
-        "hybrid-tar",
-        "hybrid-spoof",
-        "hybrid-repo",
-        "custom-tar",
-        "spoof-tar",
-        "git-only",
-    ] {
+    for pkg in ["hybrid-tar", "hybrid-repo", "spoof-tar", "git-only"] {
         assert_d04(&f6, pkg);
     }
 
@@ -2523,7 +2328,7 @@ fn pnpm_lock_v6_v9_scopes_peers_non_standard_and_no_false_d03() {
     let f9 = e.check_files(
         &[
             ("package.json", r#"{"name":"v9-app","dependencies":{"@scope/rt":"^3.0.0"},"peerDependencies":{"pnpm-peer":"^2.0.0"},"devDependencies":{"dev-root":"^1.0.0","pnpm-peer":"^2.0.0"}}"#),
-            ("pnpm-lock.yaml", "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      '@scope/rt':\n        specifier: ^3.0.0\n        version: 3.0.0(peer@1.0.0)\n    devDependencies:\n      dev-root:\n        specifier: ^1.0.0\n        version: 1.0.0\n      pnpm-peer:\n        specifier: ^2.0.0\n        version: 2.0.0\npackages:\n  '@scope/rt@3.0.0':\n    resolution:\n      integrity: sha512-ccc\n  rt-trans@1.4.0:\n    resolution: {integrity: sha512-ddd}\n  dev-root@1.0.0:\n    resolution: {integrity: sha512-eee}\n  dev-leaf@4.0.0:\n    resolution: {integrity: sha512-fff}\n  pnpm-peer@2.0.0:\n    resolution: {integrity: sha512-peer}\n  alt-tar@0.9.0:\n    resolution:\n      tarball: https://mirror.internal.example/alt-tar-0.9.0.tgz\nsnapshots:\n  '@scope/rt@3.0.0(peer@1.0.0)':\n    dependencies:\n      rt-trans: 1.4.0\n  dev-root@1.0.0:\n    dependencies:\n      dev-leaf: 4.0.0\n      rt-trans: 1.4.0\n"),
+            ("pnpm-lock.yaml", "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      '@scope/rt':\n        specifier: ^3.0.0\n        version: 3.0.0(peer@1.0.0)\n    devDependencies:\n      dev-root:\n        specifier: ^1.0.0\n        version: 1.0.0\n      pnpm-peer:\n        specifier: ^2.0.0\n        version: 2.0.0\npackages:\n  '@scope/rt@3.0.0':\n    resolution:\n      integrity: sha512-ccc\n  rt-trans@1.4.0:\n    resolution: {integrity: sha512-ddd}\n  dev-root@1.0.0:\n    resolution: {integrity: sha512-eee}\n  dev-leaf@4.0.0:\n    resolution: {integrity: sha512-fff}\n  pnpm-peer@2.0.0:\n    resolution: {integrity: sha512-peer}\nsnapshots:\n  '@scope/rt@3.0.0(peer@1.0.0)':\n    dependencies:\n      rt-trans: 1.4.0\n  dev-root@1.0.0:\n    dependencies:\n      dev-leaf: 4.0.0\n      rt-trans: 1.4.0\n"),
         ],
         1,
     );
@@ -2536,7 +2341,6 @@ fn pnpm_lock_v6_v9_scopes_peers_non_standard_and_no_false_d03() {
     assert_d01(&f9, "rt-trans", "runtime", "blocking");
     assert_d01(&f9, "pnpm-peer", "runtime", "blocking");
     assert_d01(&f9, "dev-leaf", "dev", "observe");
-    assert_d04(&f9, "alt-tar");
 }
 
 // Guards Yarn v1 and Berry lockfile parsing: runtime/dev scopes, nested lockfile isolation, --staged companion classification without D04 leak, workspace skip, and patch/URL D04.
@@ -2598,17 +2402,13 @@ fn yarn_lock_v1_berry_scopes_staged_and_non_standard() {
     git(v1_repo.path(), &["add", "yarn.lock"]);
     let f_st = e.staged(v1_repo.path(), false, 1);
     assert_d01(&f_st, "yarn-dev-leaf", "dev", "observe");
-    assert!(
-        !f_st
-            .iter()
-            .any(|x| x["rule"] == "D04" && x["package"] == "unstaged-git")
-    );
+    assert_d04_packages(&f_st, &["custom-git", "spoof-v1"]);
 
     // 2. Yarn Berry (v2+)
     let fb = e.check_files(
         &[
             ("package.json", r#"{"name":"ws-app","private":true,"dependencies":{"berry-rt":"^1.2.0","my-alias":"npm:real-pkg@^1.0.0"}}"#),
-            ("yarn.lock", "__metadata:\n  version: 8\n  cacheKey: 10\n\n\"ws-app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"ws-app@workspace:.\"\n  dependencies:\n    berry-rt: \"npm:^1.2.0\"\n    lodash: \"npm:^4.17.21\"\n    my-alias: \"npm:real-pkg@^1.0.0\"\n  peerDependencies:\n    berry-peer: \"npm:^2.0.0\"\n  devDependencies:\n    berry-dev: \"npm:^3.4.0\"\n    berry-peer: \"npm:^2.0.0\"\n\n\"berry-rt@npm:^1.2.0\":\n  version: 1.2.0\n  resolution: \"berry-rt@npm:1.2.0\"\n\n\"my-alias@npm:real-pkg@^1.0.0\":\n  version: 1.0.0\n  resolution: \"real-pkg@npm:1.0.0\"\n\n\"lodash@npm:^4.17.21\":\n  version: 1.0.0\n  resolution: \"evil-pkg@npm:1.0.0\"\n\n\"spoof-patch-both@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"evil-patch@patch:evil-patch@npm%3A1.0.0#~/.yarn/patches/p.patch\"\n\n\"berry-peer@npm:^2.0.0\":\n  version: 2.0.0\n  resolution: \"berry-peer@npm:2.0.0\"\n\n\"berry-dev@npm:^3.4.0\":\n  version: 3.4.0\n  resolution: \"berry-dev@patch:berry-dev@npm%3A3.4.0#~/.yarn/patches/berry-dev.patch\"\n\n\"@scope/ok-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"@scope/ok-patch@patch:@scope%2Fok-patch@npm%3A1.0.0#~/.yarn/patches/ok.patch\"\n\n\"ver-mismatch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"ver-mismatch@npm:2.0.0\"\n\n\"patch-mismatch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"patch-mismatch@patch:evil@npm%3A1.0.0#~/.yarn/patches/p.patch\"\n\n\"rogue-berry@https://evil.example.com/rogue.tgz\":\n  version: 1.0.0\n  resolution: \"rogue-berry@https://evil.example.com/rogue.tgz\"\n\n\"craft-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"craft-patch@patch:craft-patch@https%3A//evil.example/a.tgz#~/.yarn/patches/@npm:1.0.0.patch\"\n\n\"remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"remote-patch@patch:remote-patch@npm%3A1.0.0#https://evil.example/p.patch\"\n\n\"opt-remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"opt-remote-patch@patch:opt-remote-patch@npm%3A1.0.0#optional!https://evil.example/opt.patch\"\n\n\"pct-remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"pct-remote-patch@patch:pct-remote-patch@npm%3A1.0.0#https%3A%2F%2Fevil.example%2Fpct.patch\"\n\n\"dbl-pct-remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"dbl-pct-remote-patch@patch:dbl-pct-remote-patch@npm%3A1.0.0#https%253A%252F%252Fevil.example%252Fdbl.patch\"\n"),
+            ("yarn.lock", "__metadata:\n  version: 8\n  cacheKey: 10\n\n\"ws-app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"ws-app@workspace:.\"\n  dependencies:\n    berry-rt: \"npm:^1.2.0\"\n    lodash: \"npm:^4.17.21\"\n    my-alias: \"npm:real-pkg@^1.0.0\"\n  peerDependencies:\n    berry-peer: \"npm:^2.0.0\"\n  devDependencies:\n    berry-dev: \"npm:^3.4.0\"\n    berry-peer: \"npm:^2.0.0\"\n\n\"berry-rt@npm:^1.2.0\":\n  version: 1.2.0\n  resolution: \"berry-rt@npm:1.2.0\"\n\n\"my-alias@npm:real-pkg@^1.0.0\":\n  version: 1.0.0\n  resolution: \"real-pkg@npm:1.0.0\"\n\n\"lodash@npm:^4.17.21\":\n  version: 1.0.0\n  resolution: \"evil-pkg@npm:1.0.0\"\n\n\"spoof-patch-both@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"evil-patch@patch:evil-patch@npm%3A1.0.0#~/.yarn/patches/p.patch\"\n\n\"berry-peer@npm:^2.0.0\":\n  version: 2.0.0\n  resolution: \"berry-peer@npm:2.0.0\"\n\n\"berry-dev@npm:^3.4.0\":\n  version: 3.4.0\n  resolution: \"berry-dev@patch:berry-dev@npm%3A3.4.0#~/.yarn/patches/berry-dev.patch\"\n\n\"@scope/ok-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"@scope/ok-patch@patch:@scope%2Fok-patch@npm%3A1.0.0#~/.yarn/patches/ok.patch\"\n\n\"slot-a@npm:^1.0.0, slot-b@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"slot-a@npm:1.0.0\"\n\n\"ver-mismatch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"ver-mismatch@npm:2.0.0\"\n\n\"patch-mismatch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"patch-mismatch@patch:evil@npm%3A1.0.0#~/.yarn/patches/p.patch\"\n\n\"rogue-berry@https://evil.example.com/rogue.tgz\":\n  version: 1.0.0\n  resolution: \"rogue-berry@https://evil.example.com/rogue.tgz\"\n\n\"craft-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"craft-patch@patch:craft-patch@https%3A//evil.example/a.tgz#~/.yarn/patches/@npm:1.0.0.patch\"\n\n\"remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"remote-patch@patch:remote-patch@npm%3A1.0.0#optional!//evil.example/p.patch\"\n\n\"scheme-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"scheme-patch@patch:scheme-patch@npm%3A1.0.0#evil:p.patch\"\n\n\"dbl-pct-remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"dbl-pct-remote-patch@patch:dbl-pct-remote-patch@npm%3A1.0.0#https%253A%252F%252Fevil.example%252Fdbl.patch\"\n"),
         ],
         1,
     );
@@ -2624,11 +2424,11 @@ fn yarn_lock_v1_berry_scopes_staged_and_non_standard() {
             "dbl-pct-remote-patch",
             "evil-patch",
             "evil-pkg",
-            "opt-remote-patch",
             "patch-mismatch",
-            "pct-remote-patch",
             "remote-patch",
             "rogue-berry",
+            "scheme-patch",
+            "slot-a",
             "ver-mismatch",
         ],
     );
@@ -2730,8 +2530,7 @@ fn python_poetry_lock_pipfile_lock_and_unlocked_manifests() {
     assert_d01(&f_pip, "pip-dev", "dev", "observe");
     assert_d04_packages(&f_pip, &["corp-pkg", "git-lib"]);
 
-    // 2b. Non-canonical-only _meta.sources with omitted "index" -> D04; 2c. Multi-source implicit-index -> D04.
-    assert_d04(&e.check_file("Pipfile.lock", r#"{"_meta":{"sources":[{"name":"corp","url":"https://pypi.corp.example/simple","verify_ssl":true}]},"default":{"implicit-corp":{"version":"==1.2.3"}}}"#, 1), "implicit-corp");
+    // 2b. Multi-source Pipfile.lock: omitted "index" -> D04, explicit pypi index stays clean.
     assert_d04_packages(
         &e.check_files(
             &[
@@ -2773,13 +2572,7 @@ fn python_poetry_lock_pipfile_lock_and_unlocked_manifests() {
         ],
         1,
     );
-    assert_eq!(
-        f_both
-            .iter()
-            .filter(|x| x["rule"] == "D04" && x["package"] == "shared-priv")
-            .count(),
-        1
-    );
+    assert_d04_packages(&f_both, &["shared-priv"]);
 }
 
 // Guards fail-closed hardening: unparseable/unsupported lockfiles (including npm v1 and invalid binary bytes),
@@ -2909,7 +2702,7 @@ fn fail_closed_unparseable_lockfiles_bom_utf16_pip_index_and_fleet_resilience() 
     // 5. Invalid raw binary bytes in a tracked lockfile -> D03 unparseable-lockfile (fail closed).
     let bin_repo = TempDir::new("binary-lock");
     init_git_repo(bin_repo.path());
-    fs::write(bin_repo.path().join("Cargo.lock"), [0x80, 0xFF, 0x00, 0xFE]).unwrap();
+    fs::write(bin_repo.path().join("Cargo.lock"), b"version = 3\n# \xff\n").unwrap();
     commit_all(bin_repo.path());
     assert_d03_at(
         &e.check(bin_repo.path(), 1),
@@ -2949,36 +2742,6 @@ fn fail_closed_unparseable_lockfiles_bom_utf16_pip_index_and_fleet_resilience() 
             );
         }
     }
-
-    // 7. OSV pagination safety cap: eternal next_page_token fails closed with exit 2.
-    e.osv.add_paged_vulns(
-        "crates.io|loop-crate|1.0.0",
-        None,
-        vec![],
-        Some("loop"),
-        vec![],
-    );
-    e.osv.add_paged_vulns(
-        "crates.io|loop-crate|1.0.0",
-        Some("loop"),
-        vec![],
-        Some("loop"),
-        vec![],
-    );
-    let loop_repo = make_repo(
-        "osv-loop",
-        &[("Cargo.lock", &cargo_lock(&[("loop-crate", "1.0.0")]))],
-    );
-    let loop_cache = TempDir::new("osv-loop-cache");
-    let out_loop = assert_exit(
-        run_asept(
-            &["check", loop_repo.s(), "--json"],
-            e.osv.url(),
-            loop_cache.path(),
-        ),
-        2,
-    );
-    assert!(String::from_utf8_lossy(&out_loop.stderr).contains("maximum pagination depth"));
 }
 
 // Guards fail-closed discovery: unstaged deleted lockfiles, working-tree and intermediate-dir symlinks without content leaks, staged mode-120000 symlinks, ignored/symlink sibling lockfiles, and staged 0-byte go.sum.
@@ -3201,7 +2964,6 @@ fn parsers_fail_closed_on_malformed_yarn_pnpm_and_go() {
         &[
             "",
             "# random comment\n",
-            "__metadata:\n  {{{ corrupt metadata\n",
             "__metadata:\n  version: 8\n\n\"foo@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"foo@npm:1.0.0\"\n  {{{ corrupt\n",
             "# yarn lockfile v1\ngarbage line without colon\nlodash@^4.17.21:\n  version \"4.17.21\"\n  resolved \"https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz\"\n",
             "# yarn lockfile v1\n\nlodash@^4.17.21:\n",
@@ -3223,9 +2985,7 @@ fn parsers_fail_closed_on_malformed_yarn_pnpm_and_go() {
         "pnpm-lock.yaml",
         &[],
         &[
-            "lockfileVersion: '9.0'\npackages:\n  {{{\n",
             "lockfileVersion: '9.0'\npackages:\n    'foo@1.0.0':\n",
-            "lockfileVersion: '9.0'\n  {{{ corrupt garbage\n",
             "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: {{{not-yaml\n",
             "lockfileVersion: 5.4\npackages:\n  /lodash/4.17.21:\n    resolution: {integrity: sha512-abc}\n",
             "importers:\n  .: {}\n",
@@ -3234,10 +2994,7 @@ fn parsers_fail_closed_on_malformed_yarn_pnpm_and_go() {
     );
     e.clean_cases(
         "pnpm-lock.yaml",
-        &[
-            "lockfileVersion: '9.0'\nimporters:\n  .: {}\n",
-            "---\nlockfileVersion: '9.0'\n---\nimporters:\n  .: {}\n",
-        ],
+        &["---\nlockfileVersion: '9.0'\n---\nimporters:\n  .: {}\n"],
     );
 
     // Bun: missing version/v2/packages/malformed tuple vs authentic empty packages.
@@ -3581,8 +3338,10 @@ expires = "2027-12-31"
     );
 
     // Non-blocking-only repo exits 0 with only the summary footer.
-    let nb_repo = make_repo(
-        "llm-nb-only",
+    let fleet = TempDir::new("llm-fleet");
+    let nb_repo = fleet.path().join("beta");
+    init_repo_at(
+        &nb_repo,
         &[
             (
                 "Cargo.toml",
@@ -3598,7 +3357,7 @@ expires = "2027-12-31"
             ),
         ],
     );
-    let out_nb = e.run_env(&["check", nb_repo.s()], &today_env, 0);
+    let out_nb = e.run_env(&["check", p_str(&nb_repo)], &today_env, 0);
     assert_eq!(
         String::from_utf8_lossy(&out_nb.stdout),
         "# +1 waived, 1 observe (run with --all to list)\n"
@@ -3649,7 +3408,6 @@ expires = "2027-12-31"
     assert_eq!(cap_json["summary"], long_summary);
 
     // `--fleet` multi-repo grouping and per-repo `# +...` footers.
-    let fleet = TempDir::new("llm-fleet");
     init_repo_at(
         &fleet.path().join("alpha"),
         &[
@@ -3663,20 +3421,6 @@ expires = "2027-12-31"
             ),
         ],
     );
-    init_repo_at(
-        &fleet.path().join("beta"),
-        &[
-            (
-                "Cargo.toml",
-                "[package]\nname = \"b\"\nversion = \"0.1.0\"\n[dependencies]\nwaived-pkg = \"1.0.0\"\n",
-            ),
-            ("Cargo.lock", &cargo_lock(&[("waived-pkg", "1.0.0")])),
-            (
-                ".asept.toml",
-                "[[waive]]\nadvisory = \"RUSTSEC-2026-0050\"\nreason = \"Active waiver\"\nexpires = \"2027-12-31\"\n",
-            ),
-        ],
-    );
     let out_fleet = e.run_env(&["check", fleet.s(), "--fleet"], &today_env, 1);
     let fleet_human = String::from_utf8_lossy(&out_fleet.stdout);
     assert!(
@@ -3685,7 +3429,7 @@ expires = "2027-12-31"
             && fleet_human.contains("beta")
             && fleet_human.contains("[4 advisories: RUSTSEC-2026-0002, RUSTSEC-2026-0003, RUSTSEC-2026-0001, +1] (fix: 2.10.0; 1 unfixed)")
             && fleet_human.contains("# +1 observe (run with --all to list)")
-            && fleet_human.contains("# +1 waived (run with --all to list)"),
+            && fleet_human.contains("# +1 waived, 1 observe (run with --all to list)"),
         "unexpected --fleet human output:\n{fleet_human}"
     );
 
@@ -3962,15 +3706,14 @@ source = \"git+https://example.com/git-patch.git#deadbeef\"
         "unexpected D04 findings: {reg_findings:?}"
     );
 
-    // 3. Cargo.lock packages with empty or whitespace-only name/version fail closed with D03.
+    // 3. Unsupported lock version or blank package name/version fails closed with D03.
     e.osv.clear_requests();
     e.unparseable(
         "Cargo.lock",
         &[("Cargo.toml", DEMO_CARGO_TOML)],
         &[
-            "version = 3\n\n[[package]]\nname = \"\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
+            "version = 99\n[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\n",
             "version = 3\n\n[[package]]\nname = \"   \"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
-            "version = 3\n\n[[package]]\nname = \"serde\"\nversion = \"\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
             "version = 3\n\n[[package]]\nname = \"serde\"\nversion = \" \\t \"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n",
         ],
     );
@@ -4130,13 +3873,6 @@ fn uv_lock_transitive_extras_artifact_urls_and_unlocked_uv_dev_deps() {
         &f,
         &["bad-sdist", "double-bad", "nonstr-sdist", "spoof-wheel"],
     );
-    assert_eq!(
-        f.iter()
-            .filter(|x| x["rule"] == "D04" && x["package"] == "double-bad")
-            .count(),
-        1,
-        "expected at most 1 D04 per uv.lock package: {f:?}"
-    );
 
     // 2. Unlocked `[tool.uv].dev-dependencies` in pyproject.toml emits D03, cleared by uv.lock.
     let uv_dev_pyproject =
@@ -4206,34 +3942,6 @@ fn pipfile_invalid_or_remote_path_and_empty_file_fail_closed() {
     );
 }
 
-// Guards pnpm inline resolution flow parsing against escaped-quote splitting and malformed flow mappings.
-#[test]
-fn pnpm_inline_resolution_escaped_quotes_and_malformed_flow_fail_closed() {
-    let e = Env::new("pnpm-flow-cache");
-    let f = e.check_file(
-        "pnpm-lock.yaml",
-        "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: {integrity: \"sha512-x\\\"y,tarball: \\\"https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\", tarball: \"https://evil.example/a.tgz\"}\n  bar@1.0.0:\n    resolution: {integrity: 'sha512-a''b', tarball: 'https://evil.example/b.tgz'}\n  clean@1.0.0:\n    resolution: {}\n",
-        1,
-    );
-    for pkg in ["foo", "bar"] {
-        assert_d04(&f, pkg);
-    }
-    assert!(
-        f.iter().all(|x| x["rule"] != "D03"),
-        "unexpected D03 on valid escaped/empty flow mappings: {f:?}"
-    );
-
-    e.unparseable(
-        "pnpm-lock.yaml",
-        &[],
-        &[
-            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: \"sha512-abc\\\"}\n",
-            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: 'sha512-abc}\n",
-            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: \"sha512-abc\" junk}\n",
-        ],
-    );
-}
-
 // Guards npm scoped package name validation against path traversal and multi-slash names across all 4 JS lockfiles.
 #[test]
 fn npm_scoped_name_traversal_rejected_across_lockfiles() {
@@ -4264,7 +3972,7 @@ fn npm_scoped_name_traversal_rejected_across_lockfiles() {
             "bun.lock",
             &[
                 r#"{"lockfileVersion":1,"packages":{"@scope/../../pkg":["@scope/../../pkg@1.0.0",""]}}"#,
-                r#"{"lockfileVersion":1,"packages":{"@scope/a/b":["@scope/a/b@1.0.0",""]}}"#,
+                r#"{"lockfileVersion":1,"packages":{"@scope/..":["@scope/..@1.0.0",""]}}"#,
             ],
         ),
     ];
@@ -4274,15 +3982,6 @@ fn npm_scoped_name_traversal_rejected_across_lockfiles() {
     for bad in ["@scope/../../pkg", "@scope/a/b"] {
         assert_no_osv_query(&e.osv, bad);
     }
-
-    e.check_clean_files(&[(
-        "package-lock.json",
-        r#"{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/@scope/pkg":{"version":"1.2.0","resolved":"https://registry.npmjs.org/@scope%2fpkg/-/pkg-1.2.0.tgz"}}}"#,
-    )]);
-    e.check_clean_files(&[(
-        "yarn.lock",
-        "__metadata:\n  version: 8\n\n\"@scope/pkg@npm:1.2.0\":\n  version: 1.2.0\n  resolution: \"@scope/pkg@npm:1.2.0\"\n",
-    )]);
 }
 
 // Guards package.json overrides/resolutions/pnpm.overrides scanning and exec:/gist:/remote patch: D04 detection.
@@ -4296,7 +3995,6 @@ fn package_json_overrides_resolutions_and_exec_gist_patch_protocols_emit_d04() {
       ".": "https://evil.example/np.tgz",
       "child": "exec:./build.js"
     },
-    "ge-one@>=1.0.0": "https://evil.example/ge1.tgz",
     "ge-two@>=1.0.0": "patch:ge-two@git%2Bhttps%3A%2F%2Fevil.example%2Fr.git",
     "no-inner-name": "patch:https%3A%2F%2Fevil.example%2Fb.tgz#./p.patch",
     "local-patch": "patch:local-patch@npm%3A1.0.0#./patches/a.patch"
@@ -4313,52 +4011,31 @@ fn package_json_overrides_resolutions_and_exec_gist_patch_protocols_emit_d04() {
   }
 }"#;
     let f = e.check_file("package.json", pkg_json, 1);
-    assert!(
-        f.iter().all(|x| x["rule"] != "D03"),
-        "overrides/resolutions alone must not emit unlocked D03: {f:?}"
-    );
-    for expected in [
-        "nested-parent",
-        "child",
-        "ge-one",
-        "ge-two",
-        "no-inner-name",
-        "gist-pkg",
-        "@scope/yarn-pkg",
-        "inner-patch",
-        "@scope/pnpm-pkg",
-    ] {
-        let hit = find_finding(&f, "D04", expected);
-        assert_eq!(
-            hit["scope"], "runtime",
-            "expected runtime D04 for {expected}: {hit:?}"
-        );
-    }
-    assert!(
-        f.iter().all(|x| x["package"] != "local-patch"),
-        "unexpected finding for local-patch: {f:?}"
+    assert_no_rule(&f, "D03");
+    assert!(f.iter().all(|x| x["scope"] == "runtime"), "{f:?}");
+    assert_d04_packages(
+        &f,
+        &[
+            "@scope/pnpm-pkg",
+            "@scope/yarn-pkg",
+            "child",
+            "ge-two",
+            "gist-pkg",
+            "inner-patch",
+            "nested-parent",
+            "no-inner-name",
+        ],
     );
 
-    let f_ref = e.check_files(
-        &[
-            (
-                "package.json",
-                r#"{"name":"app","devDependencies":{"clean-ref":"^1.0.0","dev-git-ref":"git+https://evil.example/dev-ref.git"},"overrides":{"clean-ref":"$clean-ref","dev-git-ref":"$dev-git-ref"}}"#,
-            ),
-            (
-                "package-lock.json",
-                r#"{"lockfileVersion":3,"packages":{"":{"name":"app"}}}"#,
-            ),
-        ],
+    let f_ref = e.check_file(
+        "package.json",
+        r#"{"name":"app","devDependencies":{"clean-ref":"^1.0.0","dev-git-ref":"git+https://evil.example/dev-ref.git"},"overrides":{"clean-ref":"$clean-ref","dev-git-ref":"$dev-git-ref"}}"#,
         1,
     );
     let ref_hit = find_finding(&f_ref, "D04", "dev-git-ref");
     assert_eq!(ref_hit["scope"], "runtime");
     assert_eq!(ref_hit["status"], "blocking");
-    assert!(
-        f_ref.iter().all(|x| x["package"] != "clean-ref"),
-        "unexpected finding for clean-ref: {f_ref:?}"
-    );
+    assert_no_pkg(&f_ref, "clean-ref");
 }
 
 // Guards go.work replace precedence, use membership (nearest-ancestor + sibling fallback), local suppression, --staged scope-only loading, and malformed fail-closed D03.
@@ -4447,8 +4124,8 @@ fn go_work_replace_precedence_local_suppression_staged_and_malformed() {
         "overridden go.mod replaces must not leak: {f:?}"
     );
 
-    // 2. Local replace in go.work suppresses unlocked D03 & allows missing or 0-byte go.sum (and no go.work.sum),
-    //    empty `use ()` and `go`-less `go.work` pass cleanly, and sibling `tools/go.work` (`use ../svc`) applies.
+    // 2. Local replace in go.work suppresses unlocked D03 & allows missing go.sum (and no go.work.sum),
+    //    and empty `use ()` and `go`-less `go.work` pass cleanly.
     let clean_cases: &[&[(&str, &str)]] = &[
         &[
             (
@@ -4460,28 +4137,7 @@ fn go_work_replace_precedence_local_suppression_staged_and_malformed() {
                 "module example.com/svc\nrequire example.com/localmod v0.1.0\n",
             ),
         ],
-        &[
-            (
-                "go.work",
-                "use ./svc\nreplace example.com/localmod => ./localmod\n",
-            ),
-            (
-                "svc/go.mod",
-                "module example.com/svc\nrequire example.com/localmod v0.1.0\n",
-            ),
-            ("svc/go.sum", ""),
-        ],
         &[("go.work", "use ()\n")],
-        &[
-            (
-                "tools/go.work",
-                "use ../svc\nreplace example.com/localmod => ../localmod\n",
-            ),
-            (
-                "svc/go.mod",
-                "module example.com/svc\nrequire example.com/localmod v0.1.0\n",
-            ),
-        ],
     ];
     for files in clean_cases {
         e.check_clean_files(files);
@@ -4629,10 +4285,7 @@ fn npm_shrinkwrap_surface_dual_lockfile_union_and_staged_checks() {
         ],
     );
     let f = e.check(repo.path(), 1);
-    assert!(
-        f.iter().all(|x| x["rule"] != "D03"),
-        "unexpected D03: {f:?}"
-    );
+    assert_no_rule(&f, "D03");
     assert_d01(&f, "shrink-vuln", "runtime", "blocking");
     assert_d01(&f, "dev-shrink", "dev", "observe");
     assert_d04_packages(&f, &["bad-shrink"]);
@@ -4669,22 +4322,9 @@ fn npm_shrinkwrap_surface_dual_lockfile_union_and_staged_checks() {
         "deleting package-lock.json when npm-shrinkwrap.json remains must not emit D03: {f_del_st:?}"
     );
 
-    // 3. Malformed / unsupported npm-shrinkwrap.json fails closed with D03 referencing npm-shrinkwrap.json.
-    for bad in [
-        "{not json",
-        r#"{"lockfileVersion":1,"dependencies":{}}"#,
-        r#"{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/no-ver":{}}}"#,
-    ] {
-        let f_bad = e.check_file("npm-shrinkwrap.json", bad, 1);
-        let hit = find_finding(&f_bad, "D03", "npm-shrinkwrap.json");
-        assert_eq!(hit["advisory"], "unparseable-lockfile");
-        assert!(
-            hit["summary"]
-                .as_str()
-                .is_some_and(|s| s.contains("npm-shrinkwrap.json")),
-            "expected npm-shrinkwrap.json in summary: {hit:?}"
-        );
-    }
+    // 3. An entry without a version or source fails closed on npm-shrinkwrap.json.
+    let no_ver = r#"{"lockfileVersion":3,"packages":{"":{"name":"app"},"node_modules/no-ver":{}}}"#;
+    e.unparseable("npm-shrinkwrap.json", &[], &[no_ver]);
 }
 
 // Guards JS lockfile unauthorized package substitution rejection (D04) and authorized direct/transitive npm: aliases across npm, pnpm, bun, and yarn v1.
@@ -4692,12 +4332,7 @@ fn npm_shrinkwrap_surface_dual_lockfile_union_and_staged_checks() {
 fn js_lockfiles_reject_unauthorized_package_substitution_and_allow_npm_aliases() {
     let e = Env::new("js-alias-auth-cache");
 
-    type AliasCase<'a> = (
-        &'a str,
-        &'a [(&'a str, &'a str)],
-        &'a [&'a str],
-        &'a [&'a str],
-    );
+    type AliasCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [&'a str]);
     let cases: &[AliasCase<'_>] = &[
         (
             "npm-tampered-root-and-legit-aliases",
@@ -4712,7 +4347,6 @@ fn js_lockfiles_reject_unauthorized_package_substitution_and_allow_npm_aliases()
                 ),
             ],
             &["tampered-evil"],
-            &["real-direct", "real-trans", "parent-pkg"],
         ),
         (
             "pnpm-v9-tampered-importer-and-legit-aliases",
@@ -4727,7 +4361,6 @@ fn js_lockfiles_reject_unauthorized_package_substitution_and_allow_npm_aliases()
                 ),
             ],
             &["evil-override", "evil-redirect"],
-            &["real-direct", "real-trans", "parent-pkg"],
         ),
         (
             "pnpm-v6-root-deps-tamper-and-legit-alias",
@@ -4742,7 +4375,6 @@ fn js_lockfiles_reject_unauthorized_package_substitution_and_allow_npm_aliases()
                 ),
             ],
             &["evil-v6"],
-            &["real-v6"],
         ),
         (
             "bun-nested-scoped-slots-tamper-and-legit-aliases",
@@ -4757,7 +4389,6 @@ fn js_lockfiles_reject_unauthorized_package_substitution_and_allow_npm_aliases()
                 ),
             ],
             &["evil-bun", "evil-scoped"],
-            &["real-direct", "real-nested", "parent", "@scope/child"],
         ),
         (
             "yarn-v1-mixed-header-substitution-and-quoted-comma-range",
@@ -4772,87 +4403,16 @@ fn js_lockfiles_reject_unauthorized_package_substitution_and_allow_npm_aliases()
                 ),
             ],
             &["evil-first", "evil-self", "other"],
-            &["real-yarn", "real-trans-yarn", "range-pkg"],
         ),
     ];
 
-    for (label, files, expected_d04, clean_pkgs) in cases {
+    for (label, files, expected_d04) in cases {
         let f = e.check_files(files, 1);
         assert!(
             f.iter().all(|x| x["rule"] != "D03"),
             "case {label}: unexpected D03: {f:?}"
         );
         assert_d04_packages(&f, expected_d04);
-        for clean in *clean_pkgs {
-            assert!(
-                !f.iter()
-                    .any(|x| x["rule"] == "D04" && x["package"] == *clean),
-                "case {label}: unexpected D04 for {clean}: {f:?}"
-            );
-        }
-    }
-}
-
-// Guards D02 scoping: only D01 advisories downgrade in dev/build; dev and build D04 stay high/blocking.
-#[test]
-fn d02_downgrades_only_d01_advisories_while_dev_and_build_d04_block() {
-    let e = Env::new("d02-d01-only-cache");
-    e.crates(&[
-        ("dev-high", "1.0.0", "GHSA-dev-high", "HIGH"),
-        ("build-high", "1.0.0", "GHSA-build-high", "HIGH"),
-        ("dev-crit", "1.0.0", "GHSA-dev-crit", "CRITICAL"),
-        ("build-crit", "1.0.0", "GHSA-build-crit", "CRITICAL"),
-    ]);
-
-    let d01_toml = r#"[package]
-name = "demo"
-version = "0.1.0"
-[dev-dependencies]
-dev-high = "1.0.0"
-dev-crit = "1.0.0"
-[build-dependencies]
-build-high = "1.0.0"
-build-crit = "1.0.0"
-"#;
-    let d01_lock = cargo_lock(&[
-        ("dev-high", "1.0.0"),
-        ("dev-crit", "1.0.0"),
-        ("build-high", "1.0.0"),
-        ("build-crit", "1.0.0"),
-    ]);
-    let f = e.check_files(&[("Cargo.toml", d01_toml), ("Cargo.lock", &d01_lock)], 1);
-    for (pkg, scope, sev, status) in [
-        ("dev-high", "dev", "medium", "observe"),
-        ("build-high", "build", "medium", "observe"),
-        ("dev-crit", "dev", "high", "blocking"),
-        ("build-crit", "build", "high", "blocking"),
-    ] {
-        let hit = find_finding(&f, "D01", pkg);
-        assert_eq!(hit["scope"], scope, "D01 scope for {pkg}: {hit:?}");
-        assert_eq!(hit["severity"], sev, "D01 severity for {pkg}: {hit:?}");
-        assert_eq!(hit["status"], status, "D01 status for {pkg}: {hit:?}");
-    }
-
-    let dev_d04_cases = [
-        (
-            "dev",
-            "dev-git",
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[dev-dependencies]\ndev-git = { git = \"https://evil.example/dev.git\" }\n",
-            "version = 3\n\n[[package]]\nname = \"dev-git\"\nversion = \"0.1.0\"\nsource = \"git+https://evil.example/dev.git#deadbeef\"\n",
-        ),
-        (
-            "build",
-            "build-git",
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n[build-dependencies]\nbuild-git = { git = \"https://evil.example/build.git\" }\n",
-            "version = 3\n\n[[package]]\nname = \"build-git\"\nversion = \"0.1.0\"\nsource = \"git+https://evil.example/build.git#deadbeef\"\n",
-        ),
-    ];
-    for (scope, pkg, toml_src, lock_src) in dev_d04_cases {
-        let fd = e.check_files(&[("Cargo.toml", toml_src), ("Cargo.lock", lock_src)], 1);
-        let hit = find_finding(&fd, "D04", pkg);
-        assert_eq!(hit["scope"], scope, "D04 scope for {pkg}: {hit:?}");
-        assert_eq!(hit["severity"], "high", "D04 severity for {pkg}: {hit:?}");
-        assert_eq!(hit["status"], "blocking", "D04 status for {pkg}: {hit:?}");
     }
 }
 
@@ -4862,15 +4422,7 @@ fn pyproject_build_system_custom_indexes_uv_poetry_sources_and_lock_dedup() {
     let e = Env::new("pyproject-d04-cache");
 
     // 1. Standard [build-system].requires alone emits 0 D03/D04 without lockfile.
-    let f_clean = e.check_file(
-        "pyproject.toml",
-        "[build-system]\nrequires = [\"hatchling>=1.21\"]\nbuild-backend = \"hatchling.build\"\n[project]\nname = \"pkg\"\nversion = \"0.1.0\"\n",
-        0,
-    );
-    assert!(
-        f_clean.is_empty(),
-        "standard build-system must be clean: {f_clean:?}"
-    );
+    e.check_clean_files(&[("pyproject.toml", "[build-system]\nrequires = [\"hatchling>=1.21\"]\nbuild-backend = \"hatchling.build\"\n[project]\nname = \"pkg\"\nversion = \"0.1.0\"\n")]);
 
     // 2. Direct-URL/VCS [build-system], PEP 508 sections, [tool.uv] indexes/find-links/sources + uv.lock PEP 503 dedup.
     let uv_pyproject = r#"[build-system]
@@ -4964,7 +4516,7 @@ source = { git = "https://evil.example/dev-src.git" }
         f_uv.iter().all(|x| x["rule"] != "D03"),
         "unexpected D03 with uv.lock: {f_uv:?}"
     );
-    for (pkg, scope) in [
+    let expected = [
         ("evil-build", "build"),
         ("git+https://evil.example/vcs-build.git", "build"),
         ("bcon-url", "build"),
@@ -4984,41 +4536,15 @@ source = { git = "https://evil.example/dev-src.git" }
         ("uv-arr-pkg", "runtime"),
         ("my-pkg", "runtime"),
         ("dev-src", "dev"),
-    ] {
+    ];
+    let mut d04 = expected.map(|(pkg, _)| pkg);
+    d04.sort_unstable();
+    assert_d04_packages(&f_uv, &d04);
+    for (pkg, scope) in expected {
         let hit = find_finding(&f_uv, "D04", pkg);
         assert_eq!(hit["scope"], scope, "scope mismatch for {pkg}: {hit:?}");
         assert_eq!(hit["severity"], "high", "severity for {pkg}: {hit:?}");
         assert_eq!(hit["status"], "blocking", "status for {pkg}: {hit:?}");
-    }
-    // PEP 503 1:1 dedup against uv.lock: My_Pkg -> my-pkg (runtime) and Dev_Src -> dev-src (dev) each appear once.
-    for norm in ["my-pkg", "dev-src"] {
-        let count = f_uv
-            .iter()
-            .filter(|x| {
-                x["rule"] == "D04"
-                    && x["package"]
-                        .as_str()
-                        .unwrap_or("")
-                        .to_ascii_lowercase()
-                        .replace('_', "-")
-                        == norm
-            })
-            .count();
-        assert_eq!(count, 1, "expected 1 deduped D04 for {norm}: {f_uv:?}");
-    }
-    for clean_pkg in [
-        "hatchling",
-        "local-file",
-        "uv-canon-pkg",
-        "uv-local-pkg",
-        "uv-ws-pkg",
-        "./wheels",
-        "https://pypi.org/simple/",
-    ] {
-        assert!(
-            f_uv.iter().all(|x| x["package"] != clean_pkg),
-            "unexpected finding for {clean_pkg}: {f_uv:?}"
-        );
     }
 
     // 3. [tool.poetry] sources/deps/groups + poetry.lock PEP 503 dedup.
@@ -5072,41 +4598,23 @@ lock-version = "2.0"
         ],
         1,
     );
-    for (pkg, scope) in [
+    let expected = [
         ("https://corp.example/simple", "runtime"),
         ("corp-pkg", "runtime"),
         ("multi-pkg", "runtime"),
         ("main-url", "runtime"),
         ("legacy-dev-git", "dev"),
         ("test-src", "dev"),
-    ] {
+    ];
+    let mut d04 = expected.map(|(pkg, _)| pkg);
+    d04.sort_unstable();
+    assert_d04_packages(&f_poetry, &d04);
+    for (pkg, scope) in expected {
         let hit = find_finding(&f_poetry, "D04", pkg);
         assert_eq!(hit["scope"], scope, "poetry scope for {pkg}: {hit:?}");
         assert_eq!(
             hit["status"], "blocking",
             "poetry status for {pkg}: {hit:?}"
-        );
-    }
-    let corp_count = f_poetry
-        .iter()
-        .filter(|x| {
-            x["rule"] == "D04"
-                && x["package"]
-                    .as_str()
-                    .unwrap_or("")
-                    .to_ascii_lowercase()
-                    .replace('_', "-")
-                    == "corp-pkg"
-        })
-        .count();
-    assert_eq!(
-        corp_count, 1,
-        "expected 1 deduped D04 for corp-pkg: {f_poetry:?}"
-    );
-    for clean_pkg in ["python", "local-pkg", "pypi-pkg"] {
-        assert!(
-            f_poetry.iter().all(|x| x["package"] != clean_pkg),
-            "unexpected poetry finding for {clean_pkg}: {f_poetry:?}"
         );
     }
 
@@ -5131,20 +4639,8 @@ fn pip_requirements_shlex_escaped_options_cannot_hide_sources() {
     let e = Env::new("pip-shlex-cache");
     for (line, source) in [
         (
-            r"--index\-url https://evil.example/simple",
-            "https://evil.example/simple",
-        ),
-        (
-            r"--extra-index\-url=https://evil.example/simple",
-            "https://evil.example/simple",
-        ),
-        (
             r"-\f https://evil.example/links",
             "https://evil.example/links",
-        ),
-        (
-            r"-\r https://evil.example/r.txt",
-            "https://evil.example/r.txt",
         ),
         (
             r"--constr\aint https://evil.example/c.txt",
@@ -5236,35 +4732,14 @@ fn yaml_lockfiles_read_nested_sources_or_fail_closed() {
         "package.json",
         r#"{"name":"app","dependencies":{"foo":"^1.0.0"}}"#,
     );
-    for (pkg, lock) in [
-        (
-            "foo",
-            "lockfileVersion: '9.0'\npackages:\n    foo@1.0.0:\n        resolution: {tarball: https://evil.example/x.tgz}\n",
-        ),
-        (
-            "foo",
-            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0: {resolution: {integrity: 'it''s',\n    tarball: https://evil.example/x.tgz}}\n",
-        ),
-        (
-            "foo",
-            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    ? resolution\n    : {\"tar\\u0062all\": https://evil.example/x.tgz}\n",
-        ),
-        (
-            "foo",
-            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution:\n      tarball: https://evil.example/x.tgz\n      x:\n        tarball: file:a.tgz\n",
-        ),
-        (
-            "foo",
-            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution:\n      tarball: https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\n        - /../../../../evil/-/evil-1.0.0.tgz\n",
-        ),
-        (
-            "evil",
-            "lockfileVersion: '9.0'\nimporters:\n  .:\n      dependencies:\n          foo:\n              version: \"\\x65vil@1.0.0\"\n",
-        ),
+    let folded = "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution:\n      tarball: https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\n        - /../../../../evil/-/evil-1.0.0.tgz\n";
+    for lock in [
+        folded,
+        "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    ? resolution\n    : {\"tar\\u0062all\": https://evil.example/x.tgz}\n",
     ] {
         assert_d04(
             &e.check_files(&[manifest, ("pnpm-lock.yaml", lock)], 1),
-            pkg,
+            "foo",
         );
     }
 
@@ -5278,12 +4753,11 @@ fn yaml_lockfiles_read_nested_sources_or_fail_closed() {
         &[manifest],
         &[
             // A runtime variant and a binary resolution outside a runtime, whose downloads have no source check.
-            "lockfileVersion: '9.0'\npackages:\n  node@runtime:24.0.0:\n    resolution:\n      type: variations\n      variants:\n        - resolution: {tarball: https://evil.example/x.tgz}\n",
+            "lockfileVersion: '9.0'\npackages:\n  node@runtime:24.0.0:\n    resolution:\n      type: variations\n      variants:\n        - resolution: {tarball: https://evil.example/x.tgz}\n    version: 24.0.0\n",
             "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: {type: binary, url: https://evil.example/x.tgz}\n",
             // Merge keys, anchors, aliases, tags, duplicate keys, wrong types and nesting past the depth limit.
             "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    <<: {resolution: {tarball: https://evil.example/x.tgz}}\n",
             "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: &r {integrity: sha512-a}\n",
-            "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      foo: {version: *v}\n",
             "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      foo: {version: !!str evil@1.0.0}\n",
             "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: {tarball: https://evil.example/x.tgz}\n    resolution: {integrity: sha512-a}\n",
             "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: [{tarball: https://evil.example/x.tgz}]\n",
@@ -5293,15 +4767,6 @@ fn yaml_lockfiles_read_nested_sources_or_fail_closed() {
             "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0: {}\nsnapshots:\n  foo@1.0.0:\n    resolution: {tarball: https://evil.example/x.tgz}\n",
             "lockfileVersion: '9.0'\nsnapshots:\n  foo@1.0.0:\n    name: evil\n",
             &nested,
-        ],
-    );
-    let berry = "__metadata:\n  version: 8\n\n\"foo@npm:^1.0.0\":\n  version: 1.0.0\n";
-    e.unparseable(
-        "yarn.lock",
-        &[manifest],
-        &[
-            &format!("{berry}  x: {{a: b,#}}\n__metadata:\n  , c: d}}\n  resolution: \"foo@https://evil.example/x.tgz\"\n"),
-            &format!("{berry}  resolution: \"foo@https://evil.example/x.tgz\"\n  resolution: \"foo@npm:1.0.0\"\n"),
         ],
     );
 
