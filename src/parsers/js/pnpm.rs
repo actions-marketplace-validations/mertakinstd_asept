@@ -1,10 +1,9 @@
 use super::common::{
     JsDepMap, ParsedJsEntry, collect_package_json_scopes, emit_deduped_js_deps,
     extract_npm_alias_name, is_authorized_alias, is_concrete_semver_like, is_local_js_protocol,
-    is_non_standard_npm_spec, is_standard_npm_tarball_url, join_lock_subdir, norm_parent_dir,
-    parse_checked_yaml_kv, propagate_scopes_by_name, push_js_d04, record_js_entry,
-    record_npm_alias, split_npm_name_and_spec, split_npm_name_version, split_valid_npm_pkg_name,
-    strip_quotes,
+    is_non_standard_npm_spec, is_standard_npm_tarball_url, parse_checked_yaml_kv,
+    propagate_scopes_by_name, push_js_d04, record_js_entry, record_npm_alias,
+    split_npm_name_and_spec, split_npm_name_version, split_valid_npm_pkg_name, strip_quotes,
 };
 use crate::ir::{Ecosystem, Scope};
 use crate::parsers::common::{ParsedSurface, push_unparseable_d03, starts_with_ignore_ascii_case};
@@ -49,7 +48,7 @@ struct ScannedPnpmLock {
     dev_seeds: HashSet<String>,
     edges: HashMap<String, Vec<String>>,
     trans_aliases: HashSet<(String, String)>,
-    unverified_root_aliases: Vec<(String, String, String)>,
+    unverified_root_aliases: Vec<(String, String)>,
     importer_redirects: Vec<(String, String, Scope)>,
     packages: Vec<PnpmPackage>,
 }
@@ -62,7 +61,7 @@ pub(super) fn parse(
     d04_seen: &mut HashSet<(String, Scope)>,
     out: &mut ParsedSurface,
 ) {
-    let Some(mut scanned) = scan_pnpm_yaml(path, content) else {
+    let Some(mut scanned) = scan_pnpm_yaml(content) else {
         push_unparseable_d03(
             out,
             Ecosystem::Npm,
@@ -76,9 +75,9 @@ pub(super) fn parse(
     scanned.runtime_seeds.extend(pkg_seeds.runtime);
     scanned.dev_seeds.extend(pkg_seeds.dev);
     let mut root_aliases = pkg_seeds.aliases;
-    for (ws_dir, dep_key, spec) in scanned.unverified_root_aliases {
-        if !pkg_seeds.pkg_json_dirs.contains(&ws_dir) {
-            record_npm_alias(&dep_key, &spec, &mut root_aliases);
+    if !pkg_seeds.has_manifest {
+        for (dep_key, spec) in &scanned.unverified_root_aliases {
+            record_npm_alias(dep_key, spec, &mut root_aliases);
         }
     }
     for pkg in &scanned.packages {
@@ -200,11 +199,9 @@ pub(super) fn parse(
     }
 }
 
-fn scan_pnpm_yaml(path: &str, content: &str) -> Option<ScannedPnpmLock> {
-    let lock_dir = norm_parent_dir(path);
+fn scan_pnpm_yaml(content: &str) -> Option<ScannedPnpmLock> {
     let mut section = TopSection::None { allow_block: false };
     let mut importer_dep_scope: Option<Scope> = None;
-    let mut current_importer_dir: Option<String> = None;
     let mut current_dep_key: Option<String> = None;
     let mut scanned = ScannedPnpmLock::default();
 
@@ -234,7 +231,6 @@ fn scan_pnpm_yaml(path: &str, content: &str) -> Option<ScannedPnpmLock> {
 
         if indent == 0 {
             importer_dep_scope = None;
-            current_importer_dir = None;
             current_dep_key = None;
             pkg_sub = PkgSubSection::None;
             current_pkg_slot = None;
@@ -302,13 +298,9 @@ fn scan_pnpm_yaml(path: &str, content: &str) -> Option<ScannedPnpmLock> {
                 2 => {
                     importer_dep_scope = None;
                     current_dep_key = None;
-                    if let Some((imp_key, _)) =
-                        parse_checked_yaml_kv(trimmed).filter(|(_, v)| v.is_empty() || *v == "{}")
+                    if !parse_checked_yaml_kv(trimmed)
+                        .is_some_and(|(_, v)| v.is_empty() || v == "{}")
                     {
-                        current_importer_dir =
-                            Some(join_lock_subdir(&lock_dir, strip_quotes(imp_key)));
-                    } else {
-                        current_importer_dir = None;
                         has_invalid_line = true;
                     }
                 }
@@ -345,21 +337,18 @@ fn scan_pnpm_yaml(path: &str, content: &str) -> Option<ScannedPnpmLock> {
                             has_invalid_line = true;
                             continue;
                         };
-                        if let Some(scope) = importer_dep_scope {
-                            let ws_dir =
-                                current_importer_dir.as_deref().unwrap_or(lock_dir.as_str());
-                            if !record_dep_block_kv(
+                        if let Some(scope) = importer_dep_scope
+                            && !record_dep_block_kv(
                                 indent,
                                 6,
-                                ws_dir,
                                 scope,
                                 k,
                                 v,
                                 &mut current_dep_key,
                                 &mut scanned,
-                            ) {
-                                has_invalid_line = true;
-                            }
+                            )
+                        {
+                            has_invalid_line = true;
                         }
                     }
                 }
@@ -377,7 +366,6 @@ fn scan_pnpm_yaml(path: &str, content: &str) -> Option<ScannedPnpmLock> {
                     if !record_dep_block_kv(
                         indent,
                         2,
-                        &lock_dir,
                         scope,
                         k,
                         v,
@@ -547,11 +535,9 @@ fn scan_pnpm_yaml(path: &str, content: &str) -> Option<ScannedPnpmLock> {
     (lockfile_major.is_some() && !has_invalid_line).then_some(scanned)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn record_dep_block_kv(
     indent: usize,
     base_indent: usize,
-    ws_dir: &str,
     scope: Scope,
     k: &str,
     v: &str,
@@ -560,11 +546,9 @@ fn record_dep_block_kv(
 ) -> bool {
     let apply_sub_kv = |dep_key: &str, fk: &str, fv: &str, scanned: &mut ScannedPnpmLock| {
         if fk == "specifier" {
-            scanned.unverified_root_aliases.push((
-                ws_dir.to_string(),
-                dep_key.to_string(),
-                strip_quotes(fv).to_string(),
-            ));
+            scanned
+                .unverified_root_aliases
+                .push((dep_key.to_string(), strip_quotes(fv).to_string()));
         } else if fk == "version" {
             record_seed_from_version_val(
                 fv,

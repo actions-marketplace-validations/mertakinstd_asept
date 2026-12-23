@@ -5196,3 +5196,36 @@ fn pip_requirements_shlex_escaped_options_cannot_hide_sources() {
         ],
     );
 }
+
+// Guards alias authorization: a workspace that exists only inside a JS lockfile cannot vouch for a package substitution.
+#[test]
+fn js_lockfile_only_workspaces_cannot_authorize_aliases() {
+    let e = Env::new("js-ghost-ws-cache");
+    let manifest = r#"{"name":"app","dependencies":{"lodash":"^4.17.21"}}"#;
+    let npm = r#"{"lockfileVersion":3,"packages":{"":{"dependencies":{"lodash":"^4.17.21"}},"packages/ghost":{"dependencies":{"lodash":"npm:swapped@4.17.21"}},"node_modules/lodash":{"name":"swapped","version":"4.17.21","resolved":"https://registry.npmjs.org/swapped/-/swapped-4.17.21.tgz"}}}"#;
+    let pnpm = "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      lodash:\n        specifier: ^4.17.21\n        version: swapped@4.17.21\n  packages/ghost:\n    dependencies:\n      lodash:\n        specifier: npm:swapped@4.17.21\n        version: swapped@4.17.21\npackages:\n  swapped@4.17.21:\n    resolution: {integrity: sha512-aaa}\n";
+    let bun = r#"{"lockfileVersion":1,"workspaces":{"":{"dependencies":{"lodash":"^4.17.21"}},"packages/ghost":{"dependencies":{"lodash":"npm:swapped@4.17.21"}}},"packages":{"lodash":["swapped@4.17.21","",{}]}}"#;
+    let berry = "__metadata:\n  version: 8\n\n\"app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"app@workspace:.\"\n  dependencies:\n    lodash: \"npm:^4.17.21\"\n\n\"ghost@workspace:packages/ghost\":\n  version: 0.0.0-use.local\n  resolution: \"ghost@workspace:packages/ghost\"\n  dependencies:\n    lodash: \"npm:swapped@4.17.21\"\n\n\"lodash@npm:swapped@4.17.21\":\n  version: 4.17.21\n  resolution: \"swapped@npm:4.17.21\"\n";
+    let member = r#"{"name":"ghost","dependencies":{"lodash":"npm:swapped@4.17.21"}}"#;
+
+    for (lock_name, lock) in [
+        ("package-lock.json", npm),
+        ("pnpm-lock.yaml", pnpm),
+        ("bun.lock", bun),
+        ("yarn.lock", berry),
+    ] {
+        let forged = make_repo("ghost", &[("package.json", manifest), (lock_name, lock)]);
+        assert_d04_packages(&e.check(forged.path(), 1), &["swapped"]);
+        write_repo_file(forged.path(), lock_name, &format!("{lock}\n"));
+        git(forged.path(), &["add", "-A"]);
+        assert_d04_packages(&e.staged(forged.path(), false, 1), &["swapped"]);
+
+        // The same alias is legitimate once a tracked member manifest declares it, or when no manifest exists to contradict it.
+        e.check_clean_files(&[
+            ("package.json", manifest),
+            ("packages/ghost/package.json", member),
+            (lock_name, lock),
+        ]);
+        e.check_clean_files(&[(lock_name, lock)]);
+    }
+}

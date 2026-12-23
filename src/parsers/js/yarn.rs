@@ -2,8 +2,8 @@ use super::common::{
     JsDepMap, ParsedJsEntry, collect_package_json_scopes, emit_deduped_js_deps,
     extract_npm_alias_name, has_unclosed_quote, is_allowed_berry_patch_ref, is_authorized_alias,
     is_concrete_semver_like, is_local_js_protocol, is_non_standard_npm_spec,
-    is_standard_yarn_tarball_url, join_lock_subdir, norm_parent_dir, parse_checked_yaml_kv,
-    propagate_scopes_by_name, record_js_entry, split_npm_name_and_spec, strip_quotes,
+    is_standard_yarn_tarball_url, parse_checked_yaml_kv, propagate_scopes_by_name, record_js_entry,
+    split_npm_name_and_spec, strip_quotes,
 };
 use crate::ir::{Ecosystem, Scope};
 use crate::parsers::common::{
@@ -73,10 +73,8 @@ pub(super) fn parse(
         return;
     }
 
-    let lock_dir = norm_parent_dir(path);
     let mut seeds = collect_package_json_scopes(path, files, tracked_paths);
-    let allow_unbacked_header = seeds.pkg_json_dirs.is_empty();
-    let mut root_aliases = std::mem::take(&mut seeds.aliases);
+    let allow_unbacked_header = !seeds.has_manifest;
     let mut trans_aliases: HashSet<(String, String)> = HashSet::new();
     let mut directly_resolved_names: HashSet<String> = HashSet::new();
     let mut edges: HashMap<String, Vec<String>> = HashMap::new();
@@ -84,15 +82,11 @@ pub(super) fn parse(
     for entry in &entries {
         if is_berry
             && let Some(res) = entry.resolution.as_deref()
-            && let Some(ws_rel) = berry_workspace_rel_dir(res)
+            && is_berry_workspace(res)
         {
             seeds.runtime.extend(entry.deps.iter().cloned());
             seeds.runtime.extend(entry.peer_deps.iter().cloned());
             seeds.dev.extend(entry.dev_deps.iter().cloned());
-            let ws_dir = join_lock_subdir(&lock_dir, ws_rel);
-            if !seeds.pkg_json_dirs.contains(&ws_dir) {
-                root_aliases.extend(entry.aliases.iter().cloned());
-            }
             continue;
         }
         if let Some(name) = entry_package_name(entry) {
@@ -129,7 +123,7 @@ pub(super) fn parse(
 
     let auth_ctx = AliasAuthCtx {
         allow_unbacked_header,
-        root_aliases: &root_aliases,
+        root_aliases: &seeds.aliases,
         trans_aliases: &trans_aliases,
         direct_non_alias_slots: &seeds.direct_non_alias_slots,
         directly_resolved_names: &directly_resolved_names,
@@ -439,9 +433,9 @@ fn entry_package_name(entry: &YarnEntry) -> Option<String> {
     None
 }
 
-fn berry_workspace_rel_dir(res: &str) -> Option<&str> {
-    let (_, locator) = split_npm_name_and_spec(res)?;
-    strip_prefix_ignore_ascii_case(locator, "workspace:")
+fn is_berry_workspace(res: &str) -> bool {
+    split_npm_name_and_spec(res)
+        .is_some_and(|(_, locator)| starts_with_ignore_ascii_case(locator, "workspace:"))
 }
 
 fn is_local_yarn_entry(entry: &YarnEntry, is_berry: bool) -> bool {

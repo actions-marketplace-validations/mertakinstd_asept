@@ -11,9 +11,8 @@ use crate::parsers::common::{
 use common::{
     JS_LOCKFILES, JsDepMap, PackageJson, ParsedJsEntry, collect_package_json_scopes,
     emit_deduped_js_deps, extract_npm_alias_name, is_authorized_alias, is_concrete_semver_like,
-    is_non_standard_npm_spec, is_standard_npm_tarball_url, join_lock_subdir, norm_parent_dir,
-    propagate_scopes_by_name, push_js_d04, record_js_entry, record_npm_alias,
-    record_transitive_npm_alias, split_valid_npm_pkg_name,
+    is_non_standard_npm_spec, is_standard_npm_tarball_url, propagate_scopes_by_name, push_js_d04,
+    record_js_entry, record_npm_alias, record_transitive_npm_alias, split_valid_npm_pkg_name,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -186,7 +185,6 @@ fn parse_package_lock(
         return;
     };
 
-    let lock_dir = norm_parent_dir(path);
     let mut seeds = collect_package_json_scopes(path, files, tracked_paths);
     let mut root_aliases = std::mem::take(&mut seeds.aliases);
     let mut trans_aliases: HashSet<(String, String)> = HashSet::new();
@@ -197,8 +195,6 @@ fn parse_package_lock(
             continue;
         }
         if !key.contains("node_modules/") {
-            let ws_dir = join_lock_subdir(&lock_dir, key);
-            let trust_aliases = !seeds.pkg_json_dirs.contains(&ws_dir);
             for (dep_name, spec) in entry
                 .dependencies
                 .iter()
@@ -206,7 +202,7 @@ fn parse_package_lock(
                 .chain(entry.peer_dependencies.iter())
             {
                 seeds.runtime.insert(dep_name.clone());
-                if trust_aliases {
+                if !seeds.has_manifest {
                     record_npm_alias(dep_name, spec, &mut root_aliases);
                 }
                 if let Some(real) = extract_npm_alias_name(spec) {
@@ -215,7 +211,7 @@ fn parse_package_lock(
             }
             for (dep_name, spec) in &entry.dev_dependencies {
                 seeds.dev.insert(dep_name.clone());
-                if trust_aliases {
+                if !seeds.has_manifest {
                     record_npm_alias(dep_name, spec, &mut root_aliases);
                 }
                 if let Some(real) = extract_npm_alias_name(spec) {

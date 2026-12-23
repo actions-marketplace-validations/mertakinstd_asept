@@ -1,9 +1,8 @@
 use super::common::{
     JsDepMap, ParsedJsEntry, collect_package_json_scopes, emit_deduped_js_deps,
     extract_npm_alias_name, is_authorized_alias, is_concrete_semver_like, is_local_js_protocol,
-    is_non_standard_npm_spec, is_standard_npm_tarball_url, join_lock_subdir, norm_parent_dir,
-    propagate_scopes_by_name, record_js_entry, record_npm_alias, record_transitive_npm_alias,
-    split_npm_name_and_spec,
+    is_non_standard_npm_spec, is_standard_npm_tarball_url, propagate_scopes_by_name,
+    record_js_entry, record_npm_alias, record_transitive_npm_alias, split_npm_name_and_spec,
 };
 use crate::ir::{Ecosystem, Scope};
 use crate::parsers::common::{ParsedSurface, push_unparseable_d03};
@@ -71,18 +70,15 @@ pub(super) fn parse(
         return;
     };
 
-    let lock_dir = norm_parent_dir(path);
     let mut seeds = collect_package_json_scopes(path, files, tracked_paths);
     let mut root_aliases = std::mem::take(&mut seeds.aliases);
     let mut trans_aliases: HashSet<(String, String)> = HashSet::new();
     if let Some(workspaces) = obj.get("workspaces").and_then(Value::as_object) {
-        for (ws_key, ws_val) in workspaces {
+        for ws_val in workspaces.values() {
             let Some(ws) = ws_val.as_object() else {
                 continue;
             };
-            let ws_dir = join_lock_subdir(&lock_dir, ws_key);
-            let mut ws_aliases =
-                (!seeds.pkg_json_dirs.contains(&ws_dir)).then_some(&mut root_aliases);
+            let mut ws_aliases = (!seeds.has_manifest).then_some(&mut root_aliases);
             collect_dep_names(
                 ws.get("dependencies"),
                 &mut seeds.runtime,
