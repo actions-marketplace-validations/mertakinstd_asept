@@ -423,59 +423,6 @@ pub(super) fn strip_quotes(s: &str) -> &str {
     }
 }
 
-pub(super) fn has_unclosed_quote(val: &str) -> bool {
-    let trimmed = val.trim();
-    let Some(quote) = trimmed
-        .as_bytes()
-        .first()
-        .copied()
-        .filter(|&b| b == b'\'' || b == b'"')
-    else {
-        return false;
-    };
-    let bytes = &trimmed.as_bytes()[1..];
-    let mut i = 0;
-    while i < bytes.len() {
-        if quote == b'"' && bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if quote == b'\'' && bytes[i] == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == quote {
-            let tail = trimmed[i + 2..].trim_start();
-            return !tail.is_empty() && !tail.starts_with('#');
-        }
-        i += 1;
-    }
-    true
-}
-
-fn parse_yaml_kv(trimmed: &str) -> Option<(&str, &str)> {
-    if let Some(quote) = trimmed.chars().next().filter(|&c| c == '\'' || c == '"') {
-        let rest = &trimmed[1..];
-        let close = rest.find(quote)?;
-        let key = &rest[..close];
-        if key.contains('\\') {
-            return None;
-        }
-        let after = rest[close + 1..].trim_start();
-        let val = after.strip_prefix(':')?.trim();
-        return Some((key, val));
-    }
-    if let Some((key, val)) = trimmed.split_once(": ") {
-        return Some((key.trim(), val.trim()));
-    }
-    let key = trimmed.strip_suffix(':')?;
-    Some((key.trim(), ""))
-}
-
-pub(super) fn parse_checked_yaml_kv(trimmed: &str) -> Option<(&str, &str)> {
-    parse_yaml_kv(trimmed).filter(|(_, v)| !has_unclosed_quote(v))
-}
-
 pub(super) fn split_npm_name_and_spec(raw: &str) -> Option<(&str, &str)> {
     let cleaned = strip_quotes(raw).trim_start_matches('/');
     if cleaned.is_empty() {

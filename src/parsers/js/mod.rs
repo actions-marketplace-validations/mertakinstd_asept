@@ -1,6 +1,7 @@
 mod bun;
 mod common;
 mod pnpm;
+mod yaml;
 mod yarn;
 
 use crate::ir::{Ecosystem, Scope};

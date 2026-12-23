@@ -3205,12 +3205,17 @@ fn parsers_fail_closed_on_malformed_yarn_pnpm_and_go() {
             "__metadata:\n  version: 8\n\n\"foo@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"foo@npm:1.0.0\"\n  {{{ corrupt\n",
             "# yarn lockfile v1\ngarbage line without colon\nlodash@^4.17.21:\n  version \"4.17.21\"\n  resolved \"https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz\"\n",
             "# yarn lockfile v1\n\nlodash@^4.17.21:\n",
+            "# yarn lockfile v1\n\nlodash@^4.17.21:\n  version \"4.17.21\"\n  integrity \"a\" \"b\"\n",
             "# yarn lockfile v1\n\nfoo@^1.0.0:\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/foo/-/foo-1.0.0.tgz\"\n  dependencies:\n    malformed_no_value\n",
         ],
     );
     e.clean_cases(
         "yarn.lock",
-        &["# yarn lockfile v1\n", "__metadata:\n  version: 8\n"],
+        &[
+            "# yarn lockfile v1\n",
+            "# yarn lockfile v1\n\n\"linked@link:./local\":\n  version \"0.0.0\"\n  uid \"\"\n",
+            "__metadata:\n  version: 8\n",
+        ],
     );
 
     // pnpm: malformed/unsupported versions vs authentic empty & multi-doc `---`.
@@ -3219,7 +3224,6 @@ fn parsers_fail_closed_on_malformed_yarn_pnpm_and_go() {
         &[],
         &[
             "lockfileVersion: '9.0'\npackages:\n  {{{\n",
-            "lockfileVersion: '9.0'\npackages: { 'foo@1.0.0': {} }\n",
             "lockfileVersion: '9.0'\npackages:\n    'foo@1.0.0':\n",
             "lockfileVersion: '9.0'\n  {{{ corrupt garbage\n",
             "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: {{{not-yaml\n",
@@ -4225,13 +4229,7 @@ fn pnpm_inline_resolution_escaped_quotes_and_malformed_flow_fail_closed() {
         &[
             "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: \"sha512-abc\\\"}\n",
             "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: 'sha512-abc}\n",
-            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha512-abc, nested: {a: 1}}\n",
-            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: sha512-abc, }\n",
-            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {not_a_kv}\n",
             "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {integrity: \"sha512-abc\" junk}\n",
-            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {\"tar\\u0062all\": \"https://evil.example/a.tgz\"}\n",
-            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution: {type: \"g\\u0069t\", repo: \"https://evil.example/r.git\"}\n",
-            "lockfileVersion: '9.0'\npackages:\n  a@1.0.0:\n    resolution:\n      tarball: \"https://evil.example/\\u0061.tgz\"\n",
         ],
     );
 }
@@ -5228,4 +5226,97 @@ fn js_lockfile_only_workspaces_cannot_authorize_aliases() {
         ]);
         e.check_clean_files(&[(lock_name, lock)]);
     }
+}
+
+// Guards YAML lockfiles against forms that package managers load but a partial reader would skip or misplace.
+#[test]
+fn yaml_lockfiles_read_nested_sources_or_fail_closed() {
+    let e = Env::new("yaml-lock-cache");
+    let manifest = (
+        "package.json",
+        r#"{"name":"app","dependencies":{"foo":"^1.0.0"}}"#,
+    );
+    for (pkg, lock) in [
+        (
+            "foo",
+            "lockfileVersion: '9.0'\npackages:\n    foo@1.0.0:\n        resolution: {tarball: https://evil.example/x.tgz}\n",
+        ),
+        (
+            "foo",
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0: {resolution: {integrity: 'it''s',\n    tarball: https://evil.example/x.tgz}}\n",
+        ),
+        (
+            "foo",
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    ? resolution\n    : {\"tar\\u0062all\": https://evil.example/x.tgz}\n",
+        ),
+        (
+            "foo",
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution:\n      tarball: https://evil.example/x.tgz\n      x:\n        tarball: file:a.tgz\n",
+        ),
+        (
+            "foo",
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution:\n      tarball: https://registry.npmjs.org/foo/-/foo-1.0.0.tgz\n        - /../../../../evil/-/evil-1.0.0.tgz\n",
+        ),
+        (
+            "evil",
+            "lockfileVersion: '9.0'\nimporters:\n  .:\n      dependencies:\n          foo:\n              version: \"\\x65vil@1.0.0\"\n",
+        ),
+    ] {
+        assert_d04(
+            &e.check_files(&[manifest, ("pnpm-lock.yaml", lock)], 1),
+            pkg,
+        );
+    }
+
+    let nested = format!(
+        "lockfileVersion: '9.0'\nx: {}{}\n",
+        "[".repeat(200),
+        "]".repeat(200)
+    );
+    e.unparseable(
+        "pnpm-lock.yaml",
+        &[manifest],
+        &[
+            // A runtime variant and a binary resolution outside a runtime, whose downloads have no source check.
+            "lockfileVersion: '9.0'\npackages:\n  node@runtime:24.0.0:\n    resolution:\n      type: variations\n      variants:\n        - resolution: {tarball: https://evil.example/x.tgz}\n",
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: {type: binary, url: https://evil.example/x.tgz}\n",
+            // Merge keys, anchors, aliases, tags, duplicate keys, wrong types and nesting past the depth limit.
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    <<: {resolution: {tarball: https://evil.example/x.tgz}}\n",
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: &r {integrity: sha512-a}\n",
+            "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      foo: {version: *v}\n",
+            "lockfileVersion: '9.0'\nimporters:\n  .:\n    dependencies:\n      foo: {version: !!str evil@1.0.0}\n",
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: {tarball: https://evil.example/x.tgz}\n    resolution: {integrity: sha512-a}\n",
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: [{tarball: https://evil.example/x.tgz}]\n",
+            // A key that JavaScript loaders turn into inherited fields.
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    __proto__: {resolution: {tarball: https://evil.example/x.tgz}}\n",
+            // A source on the snapshot entry, which pnpm merges into the package.
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0: {}\nsnapshots:\n  foo@1.0.0:\n    resolution: {tarball: https://evil.example/x.tgz}\n",
+            "lockfileVersion: '9.0'\nsnapshots:\n  foo@1.0.0:\n    name: evil\n",
+            &nested,
+        ],
+    );
+    let berry = "__metadata:\n  version: 8\n\n\"foo@npm:^1.0.0\":\n  version: 1.0.0\n";
+    e.unparseable(
+        "yarn.lock",
+        &[manifest],
+        &[
+            &format!("{berry}  x: {{a: b,#}}\n__metadata:\n  , c: d}}\n  resolution: \"foo@https://evil.example/x.tgz\"\n"),
+            &format!("{berry}  resolution: \"foo@https://evil.example/x.tgz\"\n  resolution: \"foo@npm:1.0.0\"\n"),
+        ],
+    );
+
+    e.check_clean_files(&[
+        manifest,
+        (
+            "pnpm-lock.yaml",
+            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n\ncatalogs:\n  default:\n    foo:\n      specifier: ^1.0.0\n      version: 1.0.0\n\nimporters:\n\n  .:\n    dependencies:\n      foo:\n        specifier: ^1.0.0\n        version: 1.0.0(bar@2.0.0)\n    dependenciesMeta:\n      foo:\n        injected: true\n\npackages:\n\n  foo@1.0.0:\n    resolution: {integrity: sha512-aaa}\n    engines: {node: '>=18'}\n    cpu: [x64]\n    deprecated: \"Use \\\"bar\\\" instead\"\n    hasBin: true\n    peerDependencies:\n      bar: '*'\n    peerDependenciesMeta:\n      bar:\n        optional: true\n    bundledDependencies:\n      - baz\n\n  bar@2.0.0:\n    resolution: {integrity: sha512-bbb}\n    engines: {yarn: 1.x || \"2\"}\n    deprecated: |-\n      Use baz instead: it's maintained\n\n        - {see the docs\n\n  node@runtime:24.0.0:\n    hasBin: true\n    resolution:\n      type: variations\n      variants:\n        - resolution:\n            archive: tarball\n            integrity: sha256-ccc\n            type: binary\n            url: https://nodejs.org/download/release/v24.0.0/node-v24.0.0-linux-x64.tar.gz\n          targets:\n            - cpu: x64\n              os: linux\n    version: 24.0.0\n\nsnapshots:\n\n  foo@1.0.0(bar@2.0.0):\n    dependencies:\n      bar: 2.0.0\n    transitivePeerDependencies:\n      - supports-color\n\n  bar@2.0.0: {}\n",
+        ),
+    ]);
+    e.check_clean_files(&[
+        manifest,
+        (
+            "yarn.lock",
+            "__metadata:\n  version: 8\n\n? \"foo@npm:^1.0.0, foo@npm:^1.0.1\"\n: version: 1.0.0\n  resolution: \"foo@npm:1.0.0\"\n",
+        ),
+    ]);
 }
