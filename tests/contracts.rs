@@ -5126,3 +5126,73 @@ lock-version = "2.0"
     assert_eq!(sb["scope"], "build");
     assert_eq!(sb["status"], "blocking");
 }
+
+// Guards pip option tokenization against POSIX escapes and empty quoted values that pip's shlex resolves but a naive splitter misreads.
+#[test]
+fn pip_requirements_shlex_escaped_options_cannot_hide_sources() {
+    let e = Env::new("pip-shlex-cache");
+    for (line, source) in [
+        (
+            r"--index\-url https://evil.example/simple",
+            "https://evil.example/simple",
+        ),
+        (
+            r"--extra-index\-url=https://evil.example/simple",
+            "https://evil.example/simple",
+        ),
+        (
+            r"-\f https://evil.example/links",
+            "https://evil.example/links",
+        ),
+        (
+            r"-\r https://evil.example/r.txt",
+            "https://evil.example/r.txt",
+        ),
+        (
+            r"--constr\aint https://evil.example/c.txt",
+            "https://evil.example/c.txt",
+        ),
+        (
+            r#"--index-url "https://evil.example/a\"b""#,
+            r#"https://evil.example/a"b"#,
+        ),
+        (
+            r"--pre \-e git+https://evil.example/x.git#egg=x",
+            "git+https://evil.example/x.git#egg=x",
+        ),
+        (
+            "-f '' -e git+https://evil.example/x.git#egg=x",
+            "git+https://evil.example/x.git#egg=x",
+        ),
+    ] {
+        let f = e.check_file("requirements.txt", &format!("{line}\n"), 1);
+        assert_d04_packages(&f, &[source]);
+    }
+
+    // An include must resolve to the exact file pip opens, not to a covered look-alike.
+    for include in [
+        "--trusted-host -e -r other.txt",
+        "--global-opt -f -r other.txt",
+        "-C -i -r other.txt",
+        "-r requirements-dev.txt\u{a0}x",
+        "-r=requirements-dev.txt",
+        "-r ' requirements-dev.txt'",
+    ] {
+        let f = e.check_files(
+            &[
+                ("requirements.txt", &format!("{include}\n")),
+                ("requirements-dev.txt", ""),
+            ],
+            1,
+        );
+        assert_d03_at(&f, "unparseable-lockfile", "requirements.txt");
+    }
+
+    e.clean_cases(
+        "requirements.txt",
+        &[
+            "--index\\-url https://pypi.org/simple\n",
+            "--find-links 'wheels \\--index-url=other'\n",
+        ],
+    );
+}

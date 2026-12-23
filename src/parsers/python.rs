@@ -1512,6 +1512,16 @@ const PIP_FIND_LINKS_FLAGS: &[(&str, &str)] = &[("--find-links", "--f")];
 const PIP_EDITABLE_FLAGS: &[(&str, &str)] = &[("--editable", "--ed")];
 const PIP_REQ_FLAGS: &[(&str, &str)] = &[("--requirement", "--requirem")];
 const PIP_CONSTRAINT_FLAGS: &[(&str, &str)] = &[("--constraint", "--cons")];
+/// Options that name no source but consume a value, which must not be misread as a flag.
+const PIP_OTHER_VALUE_FLAGS: &[(&str, &str)] = &[
+    ("--no-binary", "--no-b"),
+    ("--only-binary", "--o"),
+    ("--trusted-host", "--t"),
+    ("--use-feature", "--u"),
+    ("--global-option", "--g"),
+    ("--hash", "--h"),
+    ("--config-settings", "--conf"),
+];
 
 fn extract_pip_includes(path: &str, content: &str) -> (Vec<String>, Vec<String>) {
     let mut r_targets = Vec::new();
@@ -1528,7 +1538,8 @@ fn extract_pip_includes(path: &str, content: &str) -> (Vec<String>, Vec<String>)
         let tokens = tokenize_pip_options(opts);
         let mut i = 0usize;
         while i < tokens.len() {
-            if take_flag_value(&tokens, &mut i, PIP_INDEX_FLAGS, "-i").is_some()
+            if take_flag_value(&tokens, &mut i, PIP_OTHER_VALUE_FLAGS, "-C").is_some()
+                || take_flag_value(&tokens, &mut i, PIP_INDEX_FLAGS, "-i").is_some()
                 || take_flag_value(&tokens, &mut i, PIP_FIND_LINKS_FLAGS, "-f").is_some()
                 || take_flag_value(&tokens, &mut i, PIP_EDITABLE_FLAGS, "-e").is_some()
             {
@@ -1626,31 +1637,30 @@ fn parse_requirements(
     }
 }
 
+/// Splits option text the way pip does (Python `shlex.split`, POSIX mode).
 fn tokenize_pip_options(line: &str) -> Vec<String> {
     let mut tokens = Vec::new();
-    let mut current = String::new();
+    let mut current: Option<String> = None;
     let mut quote: Option<char> = None;
+    let mut chars = line.chars().peekable();
 
-    for ch in line.chars() {
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            } else {
-                current.push(ch);
+    while let Some(ch) = chars.next() {
+        if quote.is_none() && matches!(ch, ' ' | '\t' | '\r' | '\n') {
+            tokens.extend(current.take());
+            continue;
+        }
+        let token = current.get_or_insert_default();
+        match (quote, ch) {
+            (Some(q), _) if ch == q => quote = None,
+            (None, '"' | '\'') => quote = Some(ch),
+            (None, '\\') => token.extend(chars.next()),
+            (Some('"'), '\\') => {
+                token.push(chars.next_if(|c| matches!(c, '"' | '\\')).unwrap_or(ch));
             }
-        } else if ch == '"' || ch == '\'' {
-            quote = Some(ch);
-        } else if ch.is_whitespace() {
-            if !current.is_empty() {
-                tokens.push(std::mem::take(&mut current));
-            }
-        } else {
-            current.push(ch);
+            _ => token.push(ch),
         }
     }
-    if !current.is_empty() {
-        tokens.push(current);
-    }
+    tokens.extend(current);
     tokens
 }
 
@@ -1667,14 +1677,12 @@ fn take_flag_value<'a>(
     };
     for &(canonical, min_prefix) in long_flags {
         if flag_name.len() >= min_prefix.len() && canonical.starts_with(flag_name) {
-            if let Some(val) = eq_val {
-                let v = val.trim();
+            if let Some(v) = eq_val {
                 return (!v.is_empty()).then_some(v);
             }
             if let Some(next) = tokens.get(*idx + 1) {
                 *idx += 1;
-                let v = next.trim();
-                return (!v.is_empty()).then_some(v);
+                return (!next.is_empty()).then_some(next.as_str());
             }
             return None;
         }
@@ -1683,19 +1691,16 @@ fn take_flag_value<'a>(
         if rest.is_empty() {
             if let Some(next) = tokens.get(*idx + 1) {
                 *idx += 1;
-                let v = next.trim();
-                return (!v.is_empty()).then_some(v);
+                return (!next.is_empty()).then_some(next.as_str());
             }
         } else {
-            let v = rest.strip_prefix('=').unwrap_or(rest).trim();
-            return (!v.is_empty()).then_some(v);
+            return Some(rest);
         }
     }
     None
 }
 
-fn resolve_relative_repo_path(base_file: &str, target: &str) -> Option<String> {
-    let t = target.trim();
+fn resolve_relative_repo_path(base_file: &str, t: &str) -> Option<String> {
     let tb = t.as_bytes();
     if t.is_empty()
         || t.starts_with(['/', '\\'])
@@ -1734,7 +1739,9 @@ fn inspect_pip_option_line(
     let tokens = tokenize_pip_options(line);
     let mut i = 0usize;
     while i < tokens.len() {
-        if let Some(url) = take_flag_value(&tokens, &mut i, PIP_INDEX_FLAGS, "-i") {
+        if take_flag_value(&tokens, &mut i, PIP_OTHER_VALUE_FLAGS, "-C").is_some() {
+            // Consumed: the value names no dependency source.
+        } else if let Some(url) = take_flag_value(&tokens, &mut i, PIP_INDEX_FLAGS, "-i") {
             if !is_canonical_pypi_url(url) {
                 push_d04(
                     out,
