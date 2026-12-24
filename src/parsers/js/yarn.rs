@@ -1,15 +1,17 @@
 use super::common::{
     JsDepMap, ParsedJsEntry, collect_package_json_scopes, emit_deduped_js_deps,
-    extract_npm_alias_name, has_unclosed_quote, is_allowed_berry_patch_ref, is_authorized_alias,
+    extract_npm_alias_name, is_allowed_berry_patch_ref, is_authorized_alias,
     is_concrete_semver_like, is_local_js_protocol, is_non_standard_npm_spec,
-    is_standard_yarn_tarball_url, join_lock_subdir, norm_parent_dir, parse_checked_yaml_kv,
-    propagate_scopes_by_name, record_js_entry, split_npm_name_and_spec, strip_quotes,
+    is_standard_yarn_tarball_url, propagate_scopes_by_name, record_js_entry,
+    split_npm_name_and_spec, strip_quotes,
 };
+use super::yaml::parse_yaml_documents;
 use crate::ir::{Ecosystem, Scope};
 use crate::parsers::common::{
     ParsedSurface, push_unparseable_d03, starts_with_ignore_ascii_case,
     strip_prefix_ignore_ascii_case,
 };
+use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Default)]
@@ -24,20 +26,23 @@ struct YarnEntry {
     aliases: Vec<(String, String)>,
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct BerryEntry {
+    version: Option<String>,
+    resolution: Option<String>,
+    dependencies: BTreeMap<String, String>,
+    optional_dependencies: BTreeMap<String, String>,
+    peer_dependencies: BTreeMap<String, String>,
+    dev_dependencies: BTreeMap<String, String>,
+}
+
 struct AliasAuthCtx<'a> {
     allow_unbacked_header: bool,
     root_aliases: &'a HashSet<(String, String)>,
     trans_aliases: &'a HashSet<(String, String)>,
     direct_non_alias_slots: &'a HashSet<String>,
     directly_resolved_names: &'a HashSet<String>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum YarnSubSection {
-    None,
-    Deps,
-    PeerDeps,
-    DevDeps,
 }
 
 pub(super) fn parse(
@@ -49,21 +54,25 @@ pub(super) fn parse(
     out: &mut ParsedSurface,
 ) {
     let is_berry = detect_berry(content);
-    let (entries, has_dangling_header, has_invalid_line) = parse_yarn_entries(content, is_berry);
+    let entries = if is_berry {
+        parse_berry_entries(content)
+    } else {
+        parse_v1_entries(content)
+    };
     let has_v1_header = content.lines().any(|line| {
         let trimmed = line.trim();
         trimmed.starts_with('#') && trimmed.to_ascii_lowercase().contains("yarn lockfile v1")
     });
-    let has_metadata = content.lines().any(|line| line.trim() == "__metadata:");
-    let has_malformed_entry = entries.iter().any(|entry| {
-        entry_package_name(entry).is_none()
-            || (entry.version.is_none() && entry.resolved.is_none() && entry.resolution.is_none())
-    });
-    if has_dangling_header
-        || has_invalid_line
-        || has_malformed_entry
-        || (entries.is_empty() && !has_metadata && !has_v1_header)
-    {
+    let with_name = |entry: YarnEntry| {
+        let has_identity =
+            entry.version.is_some() || entry.resolved.is_some() || entry.resolution.is_some();
+        let name = entry_package_name(&entry).filter(|_| has_identity)?;
+        Some((name, entry))
+    };
+    let named_entries: Option<Vec<_>> = entries
+        .filter(|entries| is_berry || has_v1_header || !entries.is_empty())
+        .and_then(|entries| entries.into_iter().map(with_name).collect());
+    let Some(entries) = named_entries else {
         push_unparseable_d03(
             out,
             Ecosystem::Npm,
@@ -71,65 +80,58 @@ pub(super) fn parse(
             format!("Unrecognized or malformed yarn.lock in {path}"),
         );
         return;
-    }
+    };
 
-    let lock_dir = norm_parent_dir(path);
     let mut seeds = collect_package_json_scopes(path, files, tracked_paths);
-    let allow_unbacked_header = seeds.pkg_json_dirs.is_empty();
-    let mut root_aliases = std::mem::take(&mut seeds.aliases);
+    let allow_unbacked_header = !seeds.has_manifest;
     let mut trans_aliases: HashSet<(String, String)> = HashSet::new();
     let mut directly_resolved_names: HashSet<String> = HashSet::new();
     let mut edges: HashMap<String, Vec<String>> = HashMap::new();
 
-    for entry in &entries {
+    for (name, entry) in &entries {
         if is_berry
             && let Some(res) = entry.resolution.as_deref()
-            && let Some(ws_rel) = berry_workspace_rel_dir(res)
+            && is_berry_workspace(res)
         {
             seeds.runtime.extend(entry.deps.iter().cloned());
             seeds.runtime.extend(entry.peer_deps.iter().cloned());
             seeds.dev.extend(entry.dev_deps.iter().cloned());
-            let ws_dir = join_lock_subdir(&lock_dir, ws_rel);
-            if !seeds.pkg_json_dirs.contains(&ws_dir) {
-                root_aliases.extend(entry.aliases.iter().cloned());
-            }
             continue;
         }
-        if let Some(name) = entry_package_name(entry) {
-            if entry.specifiers.iter().any(|s| {
-                split_npm_name_and_spec(s)
-                    .is_some_and(|(sn, rng)| sn == name && extract_npm_alias_name(rng).is_none())
-            }) {
-                directly_resolved_names.insert(name.clone());
-            }
-            for (dep_slot, real) in &entry.aliases {
-                let is_self_spec = entry.specifiers.iter().any(|s| {
-                    split_npm_name_and_spec(s).is_some_and(|(sn, _)| sn == dep_slot || sn == real)
-                });
-                if dep_slot != &name && real != &name && !is_self_spec {
-                    trans_aliases.insert((dep_slot.clone(), real.clone()));
-                }
-            }
-            for spec in &entry.specifiers {
-                if let Some((spec_name, _)) = split_npm_name_and_spec(spec)
-                    && spec_name != name
-                {
-                    edges
-                        .entry(spec_name.to_string())
-                        .or_default()
-                        .push(name.clone());
-                }
-            }
-            edges
-                .entry(name)
-                .or_default()
-                .extend(entry.deps.iter().cloned());
+        if entry.specifiers.iter().any(|s| {
+            split_npm_name_and_spec(s).is_some_and(|(sn, rng)| {
+                sn == name.as_str() && extract_npm_alias_name(rng).is_none()
+            })
+        }) {
+            directly_resolved_names.insert(name.clone());
         }
+        for (dep_slot, real) in &entry.aliases {
+            let is_self_spec = entry.specifiers.iter().any(|s| {
+                split_npm_name_and_spec(s).is_some_and(|(sn, _)| sn == dep_slot || sn == real)
+            });
+            if dep_slot != name && real != name && !is_self_spec {
+                trans_aliases.insert((dep_slot.clone(), real.clone()));
+            }
+        }
+        for spec in &entry.specifiers {
+            if let Some((spec_name, _)) = split_npm_name_and_spec(spec)
+                && spec_name != name
+            {
+                edges
+                    .entry(spec_name.to_string())
+                    .or_default()
+                    .push(name.clone());
+            }
+        }
+        edges
+            .entry(name.clone())
+            .or_default()
+            .extend(entry.deps.iter().cloned());
     }
 
     let auth_ctx = AliasAuthCtx {
         allow_unbacked_header,
-        root_aliases: &root_aliases,
+        root_aliases: &seeds.aliases,
         trans_aliases: &trans_aliases,
         direct_non_alias_slots: &seeds.direct_non_alias_slots,
         directly_resolved_names: &directly_resolved_names,
@@ -138,13 +140,10 @@ pub(super) fn parse(
     let mut dedup: JsDepMap = BTreeMap::new();
     let mut has_unparseable_entry = false;
 
-    for entry in entries {
+    for (name, entry) in entries {
         if is_local_yarn_entry(&entry, is_berry) {
             continue;
         }
-        let Some(name) = entry_package_name(&entry) else {
-            continue;
-        };
         let scope = propagated.get(&name).copied().unwrap_or(Scope::Runtime);
         let version = entry
             .version
@@ -196,149 +195,137 @@ fn detect_berry(content: &str) -> bool {
     false
 }
 
-fn parse_yarn_entries(content: &str, is_berry: bool) -> (Vec<YarnEntry>, bool, bool) {
+fn parse_berry_entries(content: &str) -> Option<Vec<YarnEntry>> {
+    let [doc] = <[_; 1]>::try_from(parse_yaml_documents(content)?).ok()?;
+    let mut entries: BTreeMap<String, serde_json::Value> = serde_json::from_value(doc).ok()?;
+    entries.remove("__metadata");
+    entries
+        .into_iter()
+        .map(|(header, fields)| {
+            let fields: BerryEntry = serde_json::from_value(fields).ok()?;
+            let mut entry = YarnEntry {
+                specifiers: header.split(',').map(|s| s.trim().to_string()).collect(),
+                version: fields.version,
+                resolution: fields.resolution,
+                ..YarnEntry::default()
+            };
+            let runtime = fields.dependencies.iter();
+            for (name, spec) in runtime.chain(&fields.optional_dependencies) {
+                record_dep(name, spec, &mut entry.deps, &mut entry.aliases);
+            }
+            for (name, spec) in &fields.peer_dependencies {
+                record_dep(name, spec, &mut entry.peer_deps, &mut entry.aliases);
+            }
+            for (name, spec) in &fields.dev_dependencies {
+                record_dep(name, spec, &mut entry.dev_deps, &mut entry.aliases);
+            }
+            Some(entry)
+        })
+        .collect()
+}
+
+fn parse_v1_entries(content: &str) -> Option<Vec<YarnEntry>> {
     let mut entries: Vec<YarnEntry> = Vec::new();
-    let mut current: Option<YarnEntry> = None;
     let mut header_buf = String::new();
-    let mut skipping_metadata = false;
-    let mut sub = YarnSubSection::None;
-    let mut has_invalid_line = false;
+    let mut in_deps = false;
 
     for raw_line in content.lines() {
-        let trimmed_all = raw_line.trim();
-        if trimmed_all.is_empty() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
             continue;
         }
         let leading_ws = &raw_line[..raw_line.len() - raw_line.trim_start().len()];
         if leading_ws.contains('\t') {
-            has_invalid_line = true;
-            continue;
+            return None;
         }
-        let indent = leading_ws.len();
-        let trimmed = raw_line[indent..].trim();
         if trimmed.starts_with('#') {
             continue;
         }
 
+        let indent = leading_ws.len();
         if indent == 0 {
-            if let Some(entry) = current.take() {
-                entries.push(entry);
-            }
-            sub = YarnSubSection::None;
-            skipping_metadata = false;
-
-            if !trimmed.ends_with(':') && !trimmed.ends_with(',') {
-                has_invalid_line = true;
-                header_buf.clear();
-                continue;
-            }
+            in_deps = false;
             if !header_buf.is_empty() {
                 header_buf.push(' ');
             }
             header_buf.push_str(trimmed);
-            if !trimmed.ends_with(':') {
+            if trimmed.ends_with(',') {
                 continue;
             }
-
-            let header = std::mem::take(&mut header_buf);
-            if header == "__metadata:" {
-                skipping_metadata = true;
-                continue;
-            }
-            let specifiers = parse_header_specifiers(&header, is_berry);
-            current = Some(YarnEntry {
-                specifiers,
+            entries.push(YarnEntry {
+                specifiers: parse_header_specifiers(header_buf.strip_suffix(':')?),
                 ..YarnEntry::default()
             });
+            header_buf.clear();
             continue;
         }
-
-        if indent % 2 == 1 {
-            has_invalid_line = true;
-            continue;
+        if indent % 2 == 1 || !header_buf.is_empty() {
+            return None;
         }
 
-        if skipping_metadata {
-            if parse_checked_yaml_kv(trimmed).is_none() {
-                has_invalid_line = true;
-            }
-            continue;
-        }
-        let Some(entry) = current.as_mut() else {
-            has_invalid_line = true;
-            continue;
-        };
-
+        let entry = entries.last_mut()?;
         if indent == 2 {
-            sub = YarnSubSection::None;
-            if is_berry {
-                let Some((key, val)) = parse_checked_yaml_kv(trimmed) else {
-                    has_invalid_line = true;
-                    continue;
-                };
-                match key {
-                    "version" => {
-                        set_checked_field(&mut entry.version, val, &mut has_invalid_line);
-                    }
-                    "resolution" => {
-                        set_checked_field(&mut entry.resolution, val, &mut has_invalid_line);
-                    }
-                    "dependencies" | "optionalDependencies" => sub = YarnSubSection::Deps,
-                    "peerDependencies" => sub = YarnSubSection::PeerDeps,
-                    "devDependencies" => sub = YarnSubSection::DevDeps,
-                    _ => {}
-                }
-            } else if trimmed == "dependencies:" || trimmed == "optionalDependencies:" {
-                sub = YarnSubSection::Deps;
-            } else if trimmed.ends_with(':') {
-                // Other v1 subsection header (e.g., peerDependencies).
-            } else if let Some((key, val)) = split_v1_field(trimmed) {
-                match key {
-                    "version" => set_checked_field(&mut entry.version, val, &mut has_invalid_line),
-                    "resolved" => {
-                        set_checked_field(&mut entry.resolved, val, &mut has_invalid_line);
-                    }
-                    _ => {
-                        if has_unclosed_quote(val) {
-                            has_invalid_line = true;
-                        }
-                    }
-                }
-            } else {
-                has_invalid_line = true;
-            }
-        } else if indent >= 4 && sub != YarnSubSection::None {
-            let dep_pair = if is_berry {
-                parse_checked_yaml_kv(trimmed).filter(|(k, v)| !k.is_empty() && !v.is_empty())
-            } else {
-                split_v1_dep(trimmed)
-            };
-            let Some((dep_key, dep_val)) = dep_pair else {
-                has_invalid_line = true;
+            in_deps = matches!(trimmed, "dependencies:" | "optionalDependencies:");
+            if trimmed.ends_with(':') {
                 continue;
-            };
-            let target = match sub {
-                YarnSubSection::DevDeps => &mut entry.dev_deps,
-                YarnSubSection::PeerDeps => &mut entry.peer_deps,
-                YarnSubSection::Deps | YarnSubSection::None => &mut entry.deps,
-            };
-            let name = strip_quotes(dep_key);
-            if !name.is_empty() {
-                target.push(name.to_string());
             }
-            if let Some(real) = extract_npm_alias_name(strip_quotes(dep_val)) {
-                if !name.is_empty() && real != name {
-                    entry.aliases.push((name.to_string(), real.clone()));
-                }
-                target.push(real);
+            let (key, val) = split_v1_field(trimmed)?;
+            let slot = match key {
+                "version" => &mut entry.version,
+                "resolved" => &mut entry.resolved,
+                _ => continue,
+            };
+            let cleaned = strip_quotes(val);
+            if cleaned.is_empty() {
+                return None;
             }
+            *slot = Some(cleaned.to_string());
+        } else if in_deps {
+            let (name, spec) = split_v1_dep(trimmed)?;
+            record_dep(name, spec, &mut entry.deps, &mut entry.aliases);
         }
     }
+    header_buf.is_empty().then_some(entries)
+}
 
-    if let Some(entry) = current {
-        entries.push(entry);
+fn record_dep(name: &str, spec: &str, deps: &mut Vec<String>, aliases: &mut Vec<(String, String)>) {
+    deps.push(name.to_string());
+    if let Some(real) = extract_npm_alias_name(spec) {
+        if real != name {
+            aliases.push((name.to_string(), real.clone()));
+        }
+        deps.push(real);
     }
-    (entries, !header_buf.is_empty(), has_invalid_line)
+}
+
+fn has_unclosed_quote(val: &str) -> bool {
+    let trimmed = val.trim();
+    let Some(quote) = trimmed
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(|&b| b == b'\'' || b == b'"')
+    else {
+        return false;
+    };
+    let bytes = &trimmed.as_bytes()[1..];
+    let mut i = 0;
+    while i < bytes.len() {
+        if quote == b'"' && bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if quote == b'\'' && bytes[i] == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            let tail = trimmed[i + 2..].trim_start();
+            return !tail.is_empty() && !tail.starts_with('#');
+        }
+        i += 1;
+    }
+    true
 }
 
 fn split_v1_field(trimmed: &str) -> Option<(&str, &str)> {
@@ -346,6 +333,7 @@ fn split_v1_field(trimmed: &str) -> Option<(&str, &str)> {
     let val = val.trim();
     if key.is_empty()
         || val.is_empty()
+        || has_unclosed_quote(val)
         || !key
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
@@ -353,15 +341,6 @@ fn split_v1_field(trimmed: &str) -> Option<(&str, &str)> {
         return None;
     }
     Some((key, val))
-}
-
-fn set_checked_field(slot: &mut Option<String>, val: &str, has_invalid: &mut bool) {
-    let cleaned = strip_quotes(val);
-    if has_unclosed_quote(val) || cleaned.is_empty() {
-        *has_invalid = true;
-    } else {
-        *slot = Some(cleaned.to_string());
-    }
 }
 
 fn split_outside_double_quotes(s: &str) -> Vec<&str> {
@@ -387,14 +366,8 @@ fn split_outside_double_quotes(s: &str) -> Vec<&str> {
     parts
 }
 
-fn parse_header_specifiers(header: &str, is_berry: bool) -> Vec<String> {
-    let without_colon = header.trim().strip_suffix(':').unwrap_or(header).trim();
-    let raw_parts: Vec<&str> = if is_berry {
-        strip_quotes(without_colon).split(',').collect()
-    } else {
-        split_outside_double_quotes(without_colon)
-    };
-    raw_parts
+fn parse_header_specifiers(header: &str) -> Vec<String> {
+    split_outside_double_quotes(header)
         .into_iter()
         .map(|part| strip_quotes(part).to_string())
         .filter(|s| !s.is_empty())
@@ -419,7 +392,7 @@ fn split_v1_dep(trimmed: &str) -> Option<(&str, &str)> {
     if key.is_empty() || val.is_empty() || has_unclosed_quote(val) {
         return None;
     }
-    Some((key, val))
+    Some((key, strip_quotes(val)))
 }
 
 fn entry_package_name(entry: &YarnEntry) -> Option<String> {
@@ -439,9 +412,9 @@ fn entry_package_name(entry: &YarnEntry) -> Option<String> {
     None
 }
 
-fn berry_workspace_rel_dir(res: &str) -> Option<&str> {
-    let (_, locator) = split_npm_name_and_spec(res)?;
-    strip_prefix_ignore_ascii_case(locator, "workspace:")
+fn is_berry_workspace(res: &str) -> bool {
+    split_npm_name_and_spec(res)
+        .is_some_and(|(_, locator)| starts_with_ignore_ascii_case(locator, "workspace:"))
 }
 
 fn is_local_yarn_entry(entry: &YarnEntry, is_berry: bool) -> bool {
@@ -451,10 +424,10 @@ fn is_local_yarn_entry(entry: &YarnEntry, is_berry: bool) -> bool {
     {
         return is_local_js_protocol(locator);
     }
-    let all_local_specs = !entry.specifiers.is_empty()
-        && entry.specifiers.iter().all(|s| {
-            split_npm_name_and_spec(s).is_some_and(|(_, range)| is_local_js_protocol(range))
-        });
+    let all_local_specs = entry
+        .specifiers
+        .iter()
+        .all(|s| split_npm_name_and_spec(s).is_some_and(|(_, range)| is_local_js_protocol(range)));
     if all_local_specs
         && entry
             .resolved
@@ -536,10 +509,9 @@ fn is_standard_berry_locator(
     let Some((res_name, locator)) = split_npm_name_and_spec(res) else {
         return false;
     };
-    if specifiers.is_empty()
-        || !specifiers
-            .iter()
-            .all(|spec| specifier_authorizes_name(spec, res_name, auth_ctx))
+    if !specifiers
+        .iter()
+        .all(|spec| specifier_authorizes_name(spec, res_name, auth_ctx))
     {
         return false;
     }
@@ -576,11 +548,10 @@ fn non_standard_yarn_source(
             .then(|| res.to_string());
     }
 
-    if entry.specifiers.is_empty()
-        || !entry
-            .specifiers
-            .iter()
-            .all(|s| specifier_authorizes_name(s, name, auth_ctx))
+    if !entry
+        .specifiers
+        .iter()
+        .all(|s| specifier_authorizes_name(s, name, auth_ctx))
     {
         return Some(
             entry

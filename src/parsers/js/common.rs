@@ -19,13 +19,17 @@ pub(super) const JS_LOCKFILES: &[&str] = &[
 
 pub(super) type JsDepMap = BTreeMap<(String, String), (Scope, bool, Option<String>)>;
 
+/// Dependency facts declared by the tracked `package.json` files that a lockfile covers.
+///
+/// When `has_manifest` is set, only those manifests authorize root aliases: a workspace that
+/// appears solely in the lockfile is unverified and must not vouch for a substitution.
 #[derive(Default)]
 pub(super) struct JsScopeSeeds {
     pub runtime: HashSet<String>,
     pub dev: HashSet<String>,
     pub aliases: HashSet<(String, String)>,
     pub direct_non_alias_slots: HashSet<String>,
-    pub pkg_json_dirs: HashSet<String>,
+    pub has_manifest: bool,
 }
 
 pub(super) struct ParsedJsEntry {
@@ -60,27 +64,12 @@ pub(super) struct PackageJson {
     pub pnpm: Option<PnpmPkgConfig>,
 }
 
-pub(super) fn norm_parent_dir(path: &str) -> String {
+fn norm_parent_dir(path: &str) -> String {
     Path::new(path)
         .parent()
         .and_then(|p| p.to_str())
         .unwrap_or("")
         .replace('\\', "/")
-}
-
-pub(super) fn join_lock_subdir(lock_dir: &str, rel: &str) -> String {
-    let mut clean = rel.trim().replace('\\', "/");
-    while let Some(rest) = clean.strip_prefix("./") {
-        clean = rest.to_string();
-    }
-    let clean = clean.trim_matches('/');
-    if clean.is_empty() || clean == "." {
-        lock_dir.to_string()
-    } else if lock_dir.is_empty() {
-        clean.to_string()
-    } else {
-        format!("{lock_dir}/{clean}")
-    }
 }
 
 pub(super) fn record_npm_alias(slot: &str, spec: &str, aliases: &mut HashSet<(String, String)>) {
@@ -164,7 +153,7 @@ pub(super) fn collect_package_json_scopes(
         let Ok(pkg) = serde_json::from_str::<PackageJson>(content) else {
             continue;
         };
-        seeds.pkg_json_dirs.insert(pkg_dir);
+        seeds.has_manifest = true;
         for (name, spec) in pkg
             .dependencies
             .iter()
@@ -432,59 +421,6 @@ pub(super) fn strip_quotes(s: &str) -> &str {
     } else {
         trimmed
     }
-}
-
-pub(super) fn has_unclosed_quote(val: &str) -> bool {
-    let trimmed = val.trim();
-    let Some(quote) = trimmed
-        .as_bytes()
-        .first()
-        .copied()
-        .filter(|&b| b == b'\'' || b == b'"')
-    else {
-        return false;
-    };
-    let bytes = &trimmed.as_bytes()[1..];
-    let mut i = 0;
-    while i < bytes.len() {
-        if quote == b'"' && bytes[i] == b'\\' {
-            i += 2;
-            continue;
-        }
-        if quote == b'\'' && bytes[i] == b'\'' && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == quote {
-            let tail = trimmed[i + 2..].trim_start();
-            return !tail.is_empty() && !tail.starts_with('#');
-        }
-        i += 1;
-    }
-    true
-}
-
-fn parse_yaml_kv(trimmed: &str) -> Option<(&str, &str)> {
-    if let Some(quote) = trimmed.chars().next().filter(|&c| c == '\'' || c == '"') {
-        let rest = &trimmed[1..];
-        let close = rest.find(quote)?;
-        let key = &rest[..close];
-        if key.contains('\\') {
-            return None;
-        }
-        let after = rest[close + 1..].trim_start();
-        let val = after.strip_prefix(':')?.trim();
-        return Some((key, val));
-    }
-    if let Some((key, val)) = trimmed.split_once(": ") {
-        return Some((key.trim(), val.trim()));
-    }
-    let key = trimmed.strip_suffix(':')?;
-    Some((key.trim(), ""))
-}
-
-pub(super) fn parse_checked_yaml_kv(trimmed: &str) -> Option<(&str, &str)> {
-    parse_yaml_kv(trimmed).filter(|(_, v)| !has_unclosed_quote(v))
 }
 
 pub(super) fn split_npm_name_and_spec(raw: &str) -> Option<(&str, &str)> {

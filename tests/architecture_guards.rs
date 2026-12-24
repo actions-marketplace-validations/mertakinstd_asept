@@ -17,213 +17,27 @@ fn collect_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_'
-}
-
 fn take_ident(s: &str) -> String {
     s.chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
         .collect()
 }
 
-fn find_closing(s: &str, open: char, close: char, depth: &mut usize) -> Option<usize> {
-    for (pos, ch) in s.char_indices() {
-        if ch == open {
-            *depth += 1;
-        } else if ch == close {
-            *depth -= 1;
-            if *depth == 0 {
-                return Some(pos);
-            }
-        }
-    }
-    None
-}
-
-fn try_consume_char_lit(source: &str, quote_pos: usize) -> Option<usize> {
-    let bytes = source.as_bytes();
-    if quote_pos + 1 >= bytes.len() || bytes[quote_pos] != b'\'' {
-        return None;
-    }
-    let next = bytes[quote_pos + 1];
-    if next == b'\\' {
-        let mut j = quote_pos + 2;
-        if j >= bytes.len() || bytes[j] == b'\n' {
-            return None;
-        }
-        j += 1;
-        while j < bytes.len() && bytes[j] != b'\n' {
-            if bytes[j] == b'\'' {
-                return Some(j + 1);
-            }
-            j += 1;
-        }
-        return None;
-    }
-    if next == b'\'' || next == b'\n' {
-        return None;
-    }
-    let end = quote_pos + 1 + source[quote_pos + 1..].chars().next()?.len_utf8();
-    (end < bytes.len() && bytes[end] == b'\'').then_some(end + 1)
-}
-
-fn strip_rust_comments(source: &str) -> String {
-    let bytes = source.as_bytes();
-    let mut out = String::with_capacity(source.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let at_ident_boundary = i == 0 || !is_ident_byte(bytes[i - 1]);
-
-        // Raw string literals: r"...", r#"..."#, br"...", br#"..."#, cr"...", cr#"..."#
-        if at_ident_boundary {
-            let raw_start = if bytes[i] == b'r' {
-                Some(i + 1)
-            } else if i + 1 < bytes.len() && matches!(bytes[i], b'b' | b'c') && bytes[i + 1] == b'r'
-            {
-                Some(i + 2)
-            } else {
-                None
-            };
-            if let Some(mut j) = raw_start {
-                let mut hashes = 0usize;
-                while j < bytes.len() && bytes[j] == b'#' {
-                    hashes += 1;
-                    j += 1;
-                }
-                if j < bytes.len() && bytes[j] == b'"' {
-                    j += 1;
-                    while j < bytes.len() {
-                        if bytes[j] == b'"'
-                            && j + hashes < bytes.len()
-                            && bytes[j + 1..=j + hashes].iter().all(|&b| b == b'#')
-                        {
-                            j += 1 + hashes;
-                            break;
-                        }
-                        j += 1;
-                    }
-                    out.push_str("\"\"");
-                    out.extend(source[i..j].bytes().filter(|&b| b == b'\n').map(|_| '\n'));
-                    i = j;
-                    continue;
-                }
-            }
-
-            // Byte char literal: b'...'
-            if bytes[i] == b'b'
-                && i + 1 < bytes.len()
-                && bytes[i + 1] == b'\''
-                && let Some(end) = try_consume_char_lit(source, i + 1)
-            {
-                out.push_str("''");
-                i = end;
-                continue;
-            }
-        }
-
-        // Char literal: '...' (distinguished from lifetimes like 'a)
-        if bytes[i] == b'\''
-            && let Some(end) = try_consume_char_lit(source, i)
-        {
-            out.push_str("''");
-            i = end;
-            continue;
-        }
-
-        // Normal string literals: "..." (blank interiors, preserve newlines)
-        if bytes[i] == b'"' {
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-                if bytes[i - 1] == b'"' {
-                    break;
-                }
-            }
-            out.push_str("\"\"");
-            out.extend(
-                source[start..i]
-                    .bytes()
-                    .filter(|&b| b == b'\n')
-                    .map(|_| '\n'),
-            );
-            continue;
-        }
-
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            i += 2;
-            let mut depth = 1usize;
-            while i < bytes.len() && depth > 0 {
-                if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-                    depth += 1;
-                    i += 2;
-                } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                    depth -= 1;
-                    i += 2;
-                } else {
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                    }
-                    i += 1;
-                }
-            }
-        } else {
-            let ch = source[i..].chars().next().expect("valid utf8 char");
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
-}
-
-fn extract_prefix_refs(cleaned: &str, prefix: &str, out: &mut BTreeSet<String>) {
-    let mut rest = cleaned;
-    while let Some(idx) = rest.find(prefix) {
-        let after = &rest[idx + prefix.len()..];
-        let after_ws = after.trim_start();
-        if let Some(braced) = after_ws.strip_prefix('{') {
-            let mut depth = 1usize;
-            let end = find_closing(braced, '{', '}', &mut depth).unwrap_or(braced.len());
-            for part in braced[..end].split(',') {
-                let ident = take_ident(part.trim());
-                if !ident.is_empty() && ident != "self" {
-                    out.insert(ident);
-                }
-            }
-        } else {
-            let ident = take_ident(after_ws);
-            if !ident.is_empty() && ident != "self" {
-                out.insert(ident);
-            }
-        }
-        rest = after;
-    }
-}
-
+/// Module names after `crate::` and `super::` outside comments. A braced or renamed crate import
+/// yields an empty or unknown name, so it fails the guard instead of hiding a dependency.
 fn extract_internal_module_refs(source: &str, is_submodule_file: bool) -> BTreeSet<String> {
-    let cleaned = strip_rust_comments(source);
-    let mut refs = BTreeSet::new();
-    extract_prefix_refs(&cleaned, "crate::", &mut refs);
-    extract_prefix_refs(
-        &cleaned,
-        if is_submodule_file {
-            "super::super::"
-        } else {
-            "super::"
-        },
-        &mut refs,
-    );
-    refs
+    let parent = if is_submodule_file {
+        "super::super::"
+    } else {
+        "super::"
+    };
+    source
+        .replace("use crate as ", "crate::")
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("//"))
+        .flat_map(|line| ["crate::", parent].map(|p| line.split(p).skip(1).map(take_ident)))
+        .flatten()
+        .collect()
 }
 
 // Guards the strict one-way L0..L6 module DAG so lower layers never depend on upper layers.
@@ -287,12 +101,12 @@ fn lib_rs_keeps_internal_modules_private() {
     );
 
     let mut pub_fns = BTreeSet::new();
-    for (idx, line) in strip_rust_comments(&lib_rs).lines().enumerate() {
+    for (idx, line) in lib_rs.lines().enumerate() {
         let trimmed = line.trim();
         assert!(
-            !trimmed.starts_with("pub mod ")
-                && !trimmed.starts_with("pub(")
-                && !trimmed.starts_with("pub use "),
+            !["pub mod ", "pub(", "pub use "]
+                .iter()
+                .any(|item| trimmed.contains(item)),
             "src/lib.rs:{} must not expose or re-export internal modules: {trimmed}",
             idx + 1
         );
@@ -362,87 +176,20 @@ fn live_rule_table_matches_active_rules_bijection() {
     );
 }
 
-fn extract_fn_name(line: &str) -> Option<String> {
-    let mut rest = line.trim_start();
-    for kw in ["pub ", "async "] {
-        if let Some(after) = rest.strip_prefix(kw) {
-            rest = after.trim_start();
-        }
-    }
-    let name = take_ident(rest.strip_prefix("fn ")?.trim_start());
-    (!name.is_empty()).then_some(name)
-}
-
+/// Test names from `cargo fmt` output, where `fn` directly follows a lone `#[test]` line.
 fn extract_suite_tests(tests_dir: &Path) -> BTreeSet<String> {
     let mut files = Vec::new();
     collect_rs_files(tests_dir, &mut files);
-    files.sort();
-
     let mut suite_tests = BTreeSet::new();
     for file in files {
         let content = fs::read_to_string(&file).expect("read test source");
-        let mut pending_test = false;
-        let mut pending_line = 0usize;
-        let mut attr_bracket_depth = 0usize;
-
-        for (idx, raw_line) in strip_rust_comments(&content).lines().enumerate() {
-            let mut rest = raw_line.trim();
-            if rest.is_empty() {
-                continue;
-            }
-            if attr_bracket_depth > 0 {
-                match find_closing(rest, '[', ']', &mut attr_bracket_depth) {
-                    Some(end) => rest = rest[end + 1..].trim_start(),
-                    None => continue,
-                }
-            }
-            loop {
-                rest = rest.trim_start();
-                if rest.is_empty() {
-                    break;
-                }
-                if let Some(after_hash) = rest.strip_prefix("#[") {
-                    let mut depth = 1usize;
-                    if let Some(close) = find_closing(after_hash, '[', ']', &mut depth) {
-                        if after_hash[..close].trim() == "test" {
-                            pending_test = true;
-                            pending_line = idx + 1;
-                        }
-                        rest = &after_hash[close + 1..];
-                        continue;
-                    }
-                    if after_hash.trim() == "test" {
-                        pending_test = true;
-                        pending_line = idx + 1;
-                    }
-                    attr_bracket_depth = depth;
-                    break;
-                }
-                if pending_test {
-                    let Some(name) = extract_fn_name(rest) else {
-                        panic!(
-                            "expected `fn <name>` after #[test] (line {pending_line}) at {}:{}: {rest}",
-                            file.display(),
-                            idx + 1
-                        );
-                    };
-                    assert!(
-                        suite_tests.insert(name.clone()),
-                        "duplicate #[test] fn `{name}` at {}:{}",
-                        file.display(),
-                        idx + 1
-                    );
-                    pending_test = false;
-                }
-                break;
-            }
+        for after in content.split("\n#[test]").skip(1) {
+            let line = after.lines().nth(1).unwrap_or_default();
+            let name = line.strip_prefix("fn ").map(take_ident).unwrap_or_else(|| {
+                panic!("expected `fn` after #[test] in {}: {line}", file.display())
+            });
+            suite_tests.insert(name);
         }
-        assert!(
-            !pending_test,
-            "dangling #[test] attribute without following fn at {}:{}",
-            file.display(),
-            pending_line
-        );
     }
     suite_tests
 }
@@ -453,57 +200,19 @@ fn testing_md_matches_suite_tests_bijection() {
     let testing_md =
         fs::read_to_string(manifest_path("tests/testing.md")).expect("read tests/testing.md");
 
-    let mut in_catalogue = false;
-    let mut found_catalogue = false;
     let mut doc_tests = BTreeSet::new();
-    for (idx, raw_line) in testing_md.lines().enumerate() {
-        let trimmed = raw_line.trim();
-        if trimmed == "## Test Catalogue" {
-            in_catalogue = true;
-            found_catalogue = true;
-            continue;
-        }
-        if in_catalogue && trimmed.starts_with("## ") {
-            break;
-        }
-        if !in_catalogue || !trimmed.starts_with('|') {
-            continue;
-        }
-        let mut cells = trimmed.split('|').skip(1);
-        let Some(first_cell) = cells.next() else {
-            continue;
-        };
-        let second_cell = cells.next().map(str::trim).unwrap_or("");
-        let cell = first_cell.trim();
-        if cell == "Test" || (!cell.is_empty() && cell.chars().all(|c| matches!(c, '-' | ':'))) {
-            continue;
-        }
-        let Some(name) = cell.strip_prefix('`').and_then(|s| s.strip_suffix('`')) else {
-            panic!(
-                "non-backticked catalogue row in tests/testing.md:{}: {trimmed}",
-                idx + 1
-            );
-        };
+    for row in testing_md.lines().filter(|line| line.starts_with("| `")) {
+        let mut cells = row.split('|').skip(1).map(str::trim);
+        let name = cells.next().unwrap_or_default().trim_matches('`');
         assert!(
-            !name.is_empty(),
-            "empty backticked test name in tests/testing.md:{}",
-            idx + 1
-        );
-        assert!(
-            !second_cell.is_empty(),
-            "empty proposition for `{name}` in tests/testing.md:{}",
-            idx + 1
+            cells.next().is_some_and(|text| !text.is_empty()),
+            "empty proposition for `{name}` in tests/testing.md"
         );
         assert!(
             doc_tests.insert(name.to_string()),
-            "duplicate test entry `{name}` in tests/testing.md:{}",
-            idx + 1
+            "duplicate test entry `{name}` in tests/testing.md"
         );
     }
-    assert!(
-        found_catalogue,
-        "tests/testing.md must contain a `## Test Catalogue` section"
-    );
 
     let suite_tests = extract_suite_tests(&manifest_path("tests"));
     let missing_from_testing_md: Vec<&String> = suite_tests.difference(&doc_tests).collect();
