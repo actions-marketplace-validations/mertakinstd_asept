@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.svg">
-    <img alt="asept: multi-ecosystem dependency and supply-chain control plane" src="docs/assets/hero-light.svg" width="100%">
+    <img alt="asept: freeze existing dependency debt, block new risk" src="docs/assets/hero-light.svg" width="100%">
   </picture>
 </p>
 
@@ -21,22 +21,23 @@
   <a href="#why-asept">Why Asept</a> &nbsp;·&nbsp;
   <a href="#how-asept-compares">Compare</a> &nbsp;·&nbsp;
   <a href="#ecosystems">Ecosystems</a> &nbsp;·&nbsp;
+  <a href="#limits">Limits</a> &nbsp;·&nbsp;
   <a href="#ci--pre-commit">CI &amp; Pre-commit</a> &nbsp;·&nbsp;
   <a href="#reference">Reference</a> &nbsp;·&nbsp;
   <a href="docs/architecture.md">Architecture</a>
 </p>
 
-**Asept** is a single ~4 MB Rust binary that enforces dependency and supply-chain hygiene across **Rust, JS/TS, Python, Go, and GitHub Actions**—with keyless [OSV.dev](https://osv.dev) queries, zero target-repo toolchains, and one policy from `git commit` to multi-repo fleet audits.
+**Freeze the dependency debt you already have. Block what's new.**
 
-Adopt it on existing repositories in one command: freeze legacy debt with `asept seal`, then block only **new** vulnerabilities, unlocked manifests, non-standard package sources, and unpinned GitHub Actions before they merge.
+Asept is a single ~4 MB binary that checks the dependencies of **Rust, JS/TS, Python, Go, and GitHub Actions** projects. Run `asept seal` once on an existing repository; after that, checks fail only on findings you have not sealed: known vulnerabilities from [OSV.dev](https://osv.dev), unlocked manifests, packages from outside their official registry, and unpinned Actions. It needs no API key and no language toolchain.
 
 <p align="center">
-  <img alt="Asept CLI demo: asept check catches D01, D03, and D04 findings, asept seal ratchets existing debt, and asept check --staged blocks only newly introduced risk" src="docs/assets/demo.gif" width="100%">
+  <img alt="Asept CLI demo: asept check catches D01, D03, and D04 findings, asept seal ratchets existing debt, and asept check --staged blocks a newly added unpinned action" src="docs/assets/demo.gif" width="100%">
 </p>
 
 ## Install & quick start
 
-Run immediately without installing a Rust toolchain:
+Run without installing:
 
 ```bash
 uvx asept check .                  # Python (PyPI binary wheel)
@@ -64,38 +65,42 @@ Or install globally:
 
 </details>
 
-Four commands cover local pre-commit, CI, and multi-repo audits:
+Four commands cover local, CI, and multi-repo use:
 
 ```bash
-asept check .                # audit repo (silent + exit 0 when clean)
-asept seal .                 # freeze current blocking debt centrally (--local for CI)
-asept check --staged         # pre-commit gate: reads Git index only, 0 I/O if untouched
-asept check ~/code --fleet   # audit all Git repos under a directory with deduplicated OSV batches
+asept check .                # audit a repository (silent, exit 0 when clean)
+asept seal . --local         # freeze current findings in .asept-ratchet.json; commit it
+asept check --staged         # pre-commit gate for staged dependency and workflow files
+asept check ~/code --fleet   # audit every Git repository under a directory
 ```
 
-Exit codes: `0` clean, ratcheted, waived, or observe · `1` blocking finding or expired waiver · `2` CLI, config, Git, or uncached offline error.
+Without `--local`, the baseline is stored in your user state directory instead of the repository.
+
+Exit codes: `0` nothing blocking · `1` blocking finding or expired waiver · `2` CLI, config, Git, or uncached offline error.
 
 ## Why Asept
 
-- **Zero alert fatigue on day one (`observe -> ratchet -> block`):** `asept seal` freezes existing findings by version-free fingerprint (`rule|ecosystem|package|advisory|scope`) and automatically drops them as they get fixed. Temporary exceptions use `[[waive]]` with a mandatory UTC expiry date that always fails closed once expired.
-- **Supply-chain gates beyond CVE matching (`D01`–`D04`):** Combines keyless OSV advisories (`D01`) with scope severity triage (`D02`, downgrading `dev`/`build` advisories by one tier), fail-closed lockfile honesty (`D03`: unlocked manifests, unpinned requirements, malformed or symlinked lockfiles), and source/SHA hygiene (`D04`: git/URL/custom registries, spoofed JS registry tarballs, unpinned GitHub Actions).
-- **Fast enough for every commit, scalable to a fleet:** `--staged` inspects only the Git index and exits `0` immediately with zero I/O or HTTP calls when dependency/workflow files are untouched. `--fleet` deduplicates OSV queries across repositories behind a crash-safe two-layer disk cache (`--offline` ready).
-- **One static binary, zero target-repo runtimes:** Reads Git-tracked manifests, lockfiles, and workflows directly without running `cargo`, `npm`, `pip`, or `go` and without requiring API keys or SaaS accounts.
+- **Adopt it without fixing everything first:** `asept seal` records today's blocking findings as a baseline. They are still counted but no longer fail the check, and fixed ones drop out the next time you seal. Temporary exceptions (`[[waive]]`) need a reason and an expiry date, and fail the check once expired.
+- **More than known vulnerabilities:** OSV advisories (`D01`), weighted one severity tier lower for `dev`/`build` dependencies (`D02`); unlocked, unpinned, or unreadable manifests and lockfiles (`D03`); git, URL, and custom-registry sources and unpinned GitHub Actions (`D04`).
+- **The same check at commit, in CI, and across repositories:** `--staged` makes no network calls when no dependency or workflow file is staged. `--fleet` shares OSV lookups between repositories, and `--offline` runs from the local cache.
+- **One binary, nothing else to install:** Asept reads Git-tracked files directly and never runs `cargo`, `npm`, `pip`, or `go`.
 
 ## How Asept compares
 
-| Capability | **Asept** | `osv-scanner` | `Trivy` | Ecosystem audits (`cargo-audit`, `npm audit`, …) | `Dependabot` / `Renovate` |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Single standalone binary, zero repo toolchains | **Yes** | Yes | Yes | No (per-language) | SaaS / Bot |
-| Keyless OSV vulnerability checks (`D01`) | **Yes** | Yes | Yes | Varies | Alerts / PRs |
-| Scope severity triage (`runtime` vs `dev`/`build`, `D02`) | **Yes** | Partial | Partial | Varies | No |
-| Fail-closed lockfile honesty & malformed checks (`D03`) | **Yes** | No | No | No | No |
-| Source hygiene, tarball verification & Actions SHA pinning (`D04`) | **Yes** | No | Separate checks | No | Partial |
-| Monotonic `seal` ratchet + fail-closed expiring waivers | **Yes** | Ignore file | Ignore file | Ignore file | No |
-| Zero-I/O `--staged` Git-index pre-commit gate | **Yes** | No | No | No | No |
-| Deduplicated local multi-repo `--fleet` audit | **Yes** | No | No | No | Org-level SaaS |
+| Feature | **Asept** | `osv-scanner` | `Trivy` | `zizmor` |
+| :--- | :---: | :---: | :---: | :---: |
+| Known vulnerabilities in lockfiles | **Yes** | Yes | Yes | No |
+| Baseline file that freezes existing findings (`seal`) | **Yes** | PR diff only | No | No |
+| Exceptions that expire on a set date | **Yes** | Yes | Yes | No |
+| Fails on missing lockfiles and unpinned requirements | **Yes** | No | No | No |
+| Fails on unreadable lockfiles | **Yes** | Yes | No | No |
+| Flags git, URL, and custom-registry packages | **Yes** | No | No | No |
+| Flags unpinned GitHub Actions | **Yes** | No | No | Yes |
+| Lower severity for `dev`/`build` dependencies | **Yes** | Label only | Include or skip | No |
+| Staged-files mode for pre-commit (`--staged`) | **Yes** | No | No | No |
+| Container images and OS packages | No | Yes | Yes | No |
 
-**Focused boundary:** Asept intentionally governs dependency and workflow supply-chain posture (`D01`–`D04`) only. Container images and OS packages (`Trivy`/`Grype`), secret scanning (`gitleaks`), code SAST, and automated upgrade PRs (`Dependabot`/`Renovate`) stay in dedicated tools that pair cleanly alongside Asept.
+Compared in December 2026: Asept 0.1.2, osv-scanner 2.8.1, Trivy 0.77.0, zizmor 1.33.1. Asept does not scan secrets or source code and does not open upgrade pull requests.
 
 ## Ecosystems
 
@@ -104,14 +109,21 @@ Asept inspects Git-tracked files only (`git ls-files`) and skips `.git/`, `targe
 | Ecosystem | Tracked files | Scopes | Local checks (`D03` / `D04`) |
 | :--- | :--- | :--- | :--- |
 | **Rust** | `Cargo.lock`, `Cargo.toml` | `runtime`, `dev`, `build` | Unlocked external manifest; git or custom registry |
-| **JS / TS** | `package-lock.json` (v2/v3), `pnpm-lock.yaml` (v6/v9), `yarn.lock` (v1/Berry), `bun.lock` (JSONC), `package.json` | `runtime`, `dev` | Unlocked `package.json`; git, URL, GitHub, custom registry, or spoofed tarball/locator sources |
+| **JS / TS** | `package-lock.json` / `npm-shrinkwrap.json` (v2/v3), `pnpm-lock.yaml` (v6/v9), `yarn.lock` (v1/Berry), `bun.lock` (JSONC), `package.json` | `runtime`, `dev` | Unlocked `package.json`; git, URL, GitHub, or custom registry source |
 | **Python** | `uv.lock`, `poetry.lock`, `Pipfile.lock`, `Pipfile`, `requirements*.txt`, `pyproject.toml` | `runtime`, `dev` | Unlocked `pyproject.toml`/`Pipfile`; unpinned `requirements*.txt` (`-r` runtime propagation); git, URL, or custom index |
-| **Go** | `go.mod`, `go.sum` | `runtime` | Missing/malformed `go.sum`; remote URL `replace` (local path replaces excluded cleanly) |
+| **Go** | `go.mod`, `go.sum`, `go.work` | `runtime` | Missing/malformed `go.sum`; remote URL `replace` (local path replaces are skipped) |
 | **GitHub Actions** | `.github/workflows/*.{yml,yaml}`, `action.{yml,yaml}` | `ci` | `uses:` or Docker `runs.image` not pinned to 40-char commit SHA or `@sha256:` digest |
+
+## Limits
+
+- **Sealed findings are matched by rule, package, advisory, and scope, not by file or version.** The same finding in another file, or on another version of the package, stays sealed.
+- **The repository holds its own settings.** `.asept.toml`, `.aseptignore`, and `.asept-ratchet.json` can relax the check, so review changes to them as you would CI configuration.
+- **Only the files listed above are read.** For example, `constraints.txt`, `requirements/*.txt`, `.npmrc`, `.cargo/config.toml`, and workflow `container:` images are not.
+- **`dev`/`build` advisories block only when critical.** Advisories without a severity count as medium, so a known-malicious package in `devDependencies` can be reported without blocking.
 
 ## CI & pre-commit
 
-**GitHub Actions** (downloads a SHA-256 verified release binary for Linux, macOS, or Windows):
+**GitHub Actions** (downloads the release binary for Linux, macOS, or Windows and checks its SHA-256):
 
 ```yaml
 - uses: mertakinstd/asept@<commit-sha>
@@ -119,9 +131,9 @@ Asept inspects Git-tracked files only (`git ls-files`) and skips `.git/`, `targe
     args: check .
 ```
 
-In CI, run `asept seal --local` once and commit `.asept-ratchet.json` so baselines are shared across runners.
+Commit the `.asept-ratchet.json` from `asept seal --local` so every runner uses the same baseline.
 
-**`pre-commit` framework** (`.pre-commit-config.yaml` — pin `rev` to a commit SHA or release tag; use `asept-staged-system` if `asept` is already on `PATH`):
+**`pre-commit` framework** (`.pre-commit-config.yaml` — builds from source with Cargo; use `asept-staged-system` if `asept` is already on `PATH`):
 
 ```yaml
 repos:
@@ -148,7 +160,7 @@ exec asept check --staged
   </picture>
 </p>
 
-Offline or OSV-outage runs fall back to the two-layer disk cache (`queries/` + `vulns/`) with an explicit `stale-cache` warning on `stderr` and fail closed (`exit 2`) on any uncached package.
+When offline or when OSV is unreachable, Asept uses cached results of any age, prints a `stale-cache` warning, and exits `2` if a package was never cached.
 
 ## Reference
 
@@ -167,8 +179,8 @@ match_path = ["~/code/services/**"]
 mode = "block"
 
 [[waive]]
-fingerprint = "D01|crates.io|serde_yaml|RUSTSEC-2024-0320|runtime"
-reason = "Migrating config loader off serde_yaml in Q1"
+fingerprint = "D01|crates.io|yaml-rust|RUSTSEC-2024-0320|runtime"
+reason = "Migrating config loader off yaml-rust in Q1"
 expires = "2027-03-31"    # required UTC date; past expiry always exits 1
 ```
 
