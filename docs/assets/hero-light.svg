@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1280" height="380" viewBox="0 0 1280 380" role="img" aria-labelledby="title desc">
-<title id="title">asept: multi-ecosystem dependency and supply-chain control plane</title>
+<title id="title">asept: freeze existing dependency debt, block new risk</title>
 <desc id="desc">Asept wordmark beside a sealed sterile perimeter diagram that blocks external advisories outside a spotless core.</desc>
 <style>.s{font-family:ui-sans-serif, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Helvetica Neue', Helvetica, Arial, sans-serif}.m{font-family:ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace}.b{font-weight:700}.sb{font-weight:600}.ink{fill:#0F151B}.txt{fill:#2C3843}.mut{fill:#5E6A76}</style>
 <defs>
@@ -50,8 +50,8 @@
 <circle cx="973.62" cy="173.13" r="2.6" fill="#0D9488"/>
 <g transform="translate(72 64) scale(0.8125)"><rect x="4" y="4" width="120" height="120" rx="28" fill="url(#hmtile)"/><path d="M64 27.5 L102.04 55.14 L87.51 99.86 L40.49 99.86 L25.96 55.14 Z" fill="#2DD4BF" fill-opacity="0.12" stroke="#E8F0F4" stroke-width="6" stroke-linejoin="round"/><circle cx="64" cy="27.5" r="8.5" fill="#0D131A" stroke="#2DD4BF" stroke-width="4.5"/><circle cx="102.04" cy="55.14" r="8.5" fill="#0D131A" stroke="#2DD4BF" stroke-width="4.5"/><circle cx="87.51" cy="99.86" r="8.5" fill="#0D131A" stroke="#2DD4BF" stroke-width="4.5"/><circle cx="40.49" cy="99.86" r="8.5" fill="#0D131A" stroke="#2DD4BF" stroke-width="4.5"/><circle cx="25.96" cy="55.14" r="8.5" fill="#0D131A" stroke="#2DD4BF" stroke-width="4.5"/><circle cx="64" cy="67.5" r="7" fill="#E8F0F4"/><rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="1.5"/></g>
 <text x="204" y="150" class="s b ink" font-size="84" letter-spacing="-2.5">asept</text>
-<text x="72" y="234" class="s sb ink" font-size="25">Multi-ecosystem dependency &amp; supply-chain control plane</text>
-<text x="72" y="272" class="s txt" font-size="19">~3.7 MB native binary · zero API keys · zero repo runtimes</text>
+<text x="72" y="234" class="s sb ink" font-size="25">Freeze existing dependency debt. Block new risk.</text>
+<text x="72" y="272" class="s txt" font-size="19">Rust · JS/TS · Python · Go · GitHub Actions, in one ~4 MB binary</text>
 <rect x="72" y="304" width="87.3" height="32" rx="16" fill="#F2F5F8" stroke="#D3DAE1" stroke-width="1"/>
 <text x="115.65" y="325" class="m txt" font-size="14" text-anchor="middle">D01–D04</text>
 <rect x="169.3" y="304" width="155.1" height="32" rx="16" fill="#F2F5F8" stroke="#D3DAE1" stroke-width="1"/>
