@@ -21,8 +21,6 @@ struct YarnEntry {
     resolved: Option<String>,
     resolution: Option<String>,
     deps: Vec<String>,
-    peer_deps: Vec<String>,
-    dev_deps: Vec<String>,
     aliases: Vec<(String, String)>,
 }
 
@@ -33,8 +31,6 @@ struct BerryEntry {
     resolution: Option<String>,
     dependencies: BTreeMap<String, String>,
     optional_dependencies: BTreeMap<String, String>,
-    peer_dependencies: BTreeMap<String, String>,
-    dev_dependencies: BTreeMap<String, String>,
 }
 
 struct AliasAuthCtx<'a> {
@@ -93,9 +89,9 @@ pub(super) fn parse(
             && let Some(res) = entry.resolution.as_deref()
             && is_berry_workspace(res)
         {
-            seeds.runtime.extend(entry.deps.iter().cloned());
-            seeds.runtime.extend(entry.peer_deps.iter().cloned());
-            seeds.dev.extend(entry.dev_deps.iter().cloned());
+            // Berry merges dev dependencies into `dependencies`; only manifests tell them apart.
+            let non_dev = entry.deps.iter().filter(|dep| !seeds.dev.contains(*dep));
+            seeds.runtime.extend(non_dev.cloned());
             continue;
         }
         if entry.specifiers.iter().any(|s| {
@@ -212,12 +208,6 @@ fn parse_berry_entries(content: &str) -> Option<Vec<YarnEntry>> {
             let runtime = fields.dependencies.iter();
             for (name, spec) in runtime.chain(&fields.optional_dependencies) {
                 record_dep(name, spec, &mut entry.deps, &mut entry.aliases);
-            }
-            for (name, spec) in &fields.peer_dependencies {
-                record_dep(name, spec, &mut entry.peer_deps, &mut entry.aliases);
-            }
-            for (name, spec) in &fields.dev_dependencies {
-                record_dep(name, spec, &mut entry.dev_deps, &mut entry.aliases);
             }
             Some(entry)
         })
