@@ -7,6 +7,32 @@ and Asept adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-24
+
+This release reads several files and options that 0.1.1 skipped, so a repository that passed before may report new `D03` or `D04` findings.
+
+### Added
+
+- **Output:** Human output groups advisories by package with the highest fix version they report, collapses non-blocking findings into a footer, and lists every finding under `--all`.
+- **Go:** `go.work` `replace` directives, with workspace precedence over `go.mod`.
+- **JavaScript / TypeScript:** `npm-shrinkwrap.json`, and `D04` for non-standard `overrides`, `resolutions`, `pnpm.overrides`, `exec:`, `gist:`, and remote `patch:` specs in `package.json`.
+- **Python:** `D04` for direct URLs and custom indexes or sources across `pyproject.toml` (`[build-system]`, `[project]`, `[tool.uv]`, `[tool.poetry]`).
+- **Rust:** `D04` for custom registries and `[patch]` / `[replace]` sources declared in `Cargo.toml`.
+
+### Changed
+
+- `--json` prints a single compact line; the schema is still `1`.
+- `D02` lowers only `D01` advisories. `D04` findings in `dev` and `build` scopes now keep their severity and block.
+- Advisory details are fetched by at most four workers, and the cache no longer calls `fsync`.
+- Tracked dependency files larger than 64 MiB fail closed with `D03`.
+
+### Fixed & Hardened
+
+- **JavaScript / TypeScript:** `pnpm-lock.yaml` and Yarn Berry `yarn.lock` are read with a YAML parser, so sources written with unusual indentation, flow mappings, continuation lines, or escapes are checked, and forms that package managers read differently fail closed. pnpm entries whose key does not match their resolution, name, or version fail closed, and runtime binaries from an unknown host or for another version emit `D04`. A workspace that exists only in a lockfile can no longer declare an `npm:` alias for a substituted package. Scoped names with path traversal are rejected.
+- **Python:** pip options follow pip's own quoting and escaping rules, continuations and `-c` constraints are resolved like pip, and `uv.lock` extras and artifact URLs are checked.
+- **Rust:** `Cargo.lock` entries with an empty name or version fail closed.
+- **OSV client:** Advisory details that are not JSON objects fail closed without entering the cache, and live checks work without `HOME`.
+
 ## [0.1.1] - 2026-12-19
 
 ### Added
