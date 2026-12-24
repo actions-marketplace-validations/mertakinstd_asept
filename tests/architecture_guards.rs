@@ -104,9 +104,9 @@ fn lib_rs_keeps_internal_modules_private() {
     for (idx, line) in lib_rs.lines().enumerate() {
         let trimmed = line.trim();
         assert!(
-            !trimmed.starts_with("pub mod ")
-                && !trimmed.starts_with("pub(")
-                && !trimmed.starts_with("pub use "),
+            !["pub mod ", "pub(", "pub use "]
+                .iter()
+                .any(|item| trimmed.contains(item)),
             "src/lib.rs:{} must not expose or re-export internal modules: {trimmed}",
             idx + 1
         );
@@ -183,8 +183,8 @@ fn extract_suite_tests(tests_dir: &Path) -> BTreeSet<String> {
     let mut suite_tests = BTreeSet::new();
     for file in files {
         let content = fs::read_to_string(&file).expect("read test source");
-        for after in content.split("#[test]\n").skip(1) {
-            let line = after.lines().next().unwrap_or_default();
+        for after in content.split("\n#[test]").skip(1) {
+            let line = after.lines().nth(1).unwrap_or_default();
             let name = line.strip_prefix("fn ").map(take_ident).unwrap_or_else(|| {
                 panic!("expected `fn` after #[test] in {}: {line}", file.display())
             });

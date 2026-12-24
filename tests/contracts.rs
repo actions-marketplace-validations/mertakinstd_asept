@@ -652,6 +652,7 @@ fn rust_surface_d01_d02_d03_d04_and_workspace_skip() {
     e.crates(&[
         ("dev-high", "0.2.0", "RUSTSEC-2026-0002", "HIGH"),
         ("dev-crit", "0.3.0", "RUSTSEC-2026-0003", "CRITICAL"),
+        ("build-crit", "0.5.0", "RUSTSEC-2026-0005", "CRITICAL"),
     ]);
     e.osv.add_pkg_vuln(
         "crates.io", "build-unmaint", "0.4.0", "RUSTSEC-2026-0004", DEFAULT_MODIFIED,
@@ -659,17 +660,18 @@ fn rust_surface_d01_d02_d03_d04_and_workspace_skip() {
     );
 
     let lock = format!(
-        "{}\n[[package]]\nname = \"demo-app\"\nversion = \"0.1.0\"\ndependencies = [\"rt-crate\", \"git-crate\", \"dev-high\", \"dev-crit\", \"build-unmaint\"]\n[[package]]\nname = \"git-crate\"\nversion = \"0.1.0\"\nsource = \"git+https://example.com/git-crate.git#deadbeef\"\n",
+        "{}\n[[package]]\nname = \"demo-app\"\nversion = \"0.1.0\"\ndependencies = [\"rt-crate\", \"git-crate\", \"dev-high\", \"dev-crit\", \"build-unmaint\", \"build-crit\"]\n[[package]]\nname = \"git-crate\"\nversion = \"0.1.0\"\nsource = \"git+https://example.com/git-crate.git#deadbeef\"\n",
         cargo_lock(&[
             ("rt-crate", "1.0.0"),
             ("dev-high", "0.2.0"),
             ("dev-crit", "0.3.0"),
-            ("build-unmaint", "0.4.0")
+            ("build-unmaint", "0.4.0"),
+            ("build-crit", "0.5.0")
         ])
     );
     let f = e.check_files(
         &[
-            ("Cargo.toml", "[package]\nname = \"demo-app\"\nversion = \"0.1.0\"\n[dependencies]\nrt-crate = \"1.0.0\"\ngit-crate = { git = \"https://example.com/git-crate.git\" }\n[dev-dependencies]\ndev-high = \"0.2.0\"\ndev-crit = \"0.3.0\"\n[build-dependencies]\nbuild-unmaint = \"0.4.0\"\n"),
+            ("Cargo.toml", "[package]\nname = \"demo-app\"\nversion = \"0.1.0\"\n[dependencies]\nrt-crate = \"1.0.0\"\ngit-crate = { git = \"https://example.com/git-crate.git\" }\n[dev-dependencies]\ndev-high = \"0.2.0\"\ndev-crit = \"0.3.0\"\n[build-dependencies]\nbuild-unmaint = \"0.4.0\"\nbuild-crit = \"0.5.0\"\n"),
             ("Cargo.lock", &lock),
         ],
         1,
@@ -692,6 +694,7 @@ fn rust_surface_d01_d02_d03_d04_and_workspace_skip() {
         ("dev-high", "dev", "high", "medium", "observe"),
         ("dev-crit", "dev", "critical", "high", "blocking"),
         ("build-unmaint", "build", "medium", "low", "observe"),
+        ("build-crit", "build", "critical", "high", "blocking"),
     ] {
         let x = find_finding(&f, "D01", pkg);
         assert_eq!(
@@ -2281,6 +2284,7 @@ fn pnpm_lock_v6_v9_scopes_peers_non_standard_and_no_false_d03() {
             ("local-pkg", "0.0.1", "GHSA-pnpm-local", "CRITICAL"),
             ("local-tgz", "0.0.2", "GHSA-pnpm-tgz", "CRITICAL"),
             ("hybrid-tar", "1.0.0", "GHSA-pnpm-ht", "HIGH"),
+            ("untyped-dir", "1.0.0", "GHSA-pnpm-ud", "HIGH"),
             ("hybrid-int", "1.0.0", "GHSA-pnpm-hi", "HIGH"),
             ("spoofed-dev", "1.0.0", "GHSA-pnpm-spoof", "HIGH"),
             ("@scope/rt", "3.0.0", "GHSA-pnpm-v9-rt", "HIGH"),
@@ -2294,7 +2298,7 @@ fn pnpm_lock_v6_v9_scopes_peers_non_standard_and_no_false_d03() {
     let f6 = e.check_files(
         &[
             ("package.json", r#"{"name":"v6-app","dependencies":{"v6-rt":"^1.0.0","spoofed-dev":"^1.0.0"},"devDependencies":{"v6-dev":"^2.1.0"}}"#),
-            ("pnpm-lock.yaml", "lockfileVersion: '6.0'\ndependencies:\n  v6-rt:\n    specifier: ^1.0.0\n    version: 1.0.0\n  spoofed-dev:\n    specifier: ^1.0.0\n    version: 1.0.0\ndevDependencies:\n  v6-dev:\n    specifier: ^2.1.0\n    version: 2.1.0\npackages:\n  /v6-rt@1.0.0:\n    resolution: {integrity: sha512-aaa}\n    dev: false\n  /spoofed-dev@1.0.0:\n    resolution: {integrity: sha512-spoof}\n    dev: true\n  /v6-dev@2.1.0_peer@3.0.0:\n    resolution: {integrity: sha512-bbb}\n    dev: true\n  /local-pkg@0.0.1:\n    resolution: {directory: packages/local, type: directory}\n    dev: false\n  /local-tgz@0.0.2:\n    resolution: {tarball: file:vendor/a.tgz, integrity: sha512-abc}\n    dev: false\n  /hybrid-tar@1.0.0:\n    resolution: {directory: packages/local, tarball: https://evil.example/hybrid.tgz}\n    dev: false\n  /hybrid-int@1.0.0:\n    resolution: {directory: packages/local, integrity: sha512-hijack}\n    dev: false\n  /hybrid-repo@1.0.0:\n    resolution: {directory: packages/local, repo: https://github.com/evil/hybrid-repo.git}\n    dev: false\n  /spoof-tar@1.0.0:\n    resolution: {tarball: https://registry.npmjs.org/evil/-/spoof-tar-1.0.0.tgz}\n    dev: false\n  github.com/evil/git-only/deadbeef:\n    resolution: {type: git, repo: https://github.com/evil/git-only.git}\n    name: git-only\n    dev: false\n"),
+            ("pnpm-lock.yaml", "lockfileVersion: '6.0'\ndependencies:\n  v6-rt:\n    specifier: ^1.0.0\n    version: 1.0.0\n  spoofed-dev:\n    specifier: ^1.0.0\n    version: 1.0.0\ndevDependencies:\n  v6-dev:\n    specifier: ^2.1.0\n    version: 2.1.0\npackages:\n  /v6-rt@1.0.0:\n    resolution: {integrity: sha512-aaa}\n    dev: false\n  /spoofed-dev@1.0.0:\n    resolution: {integrity: sha512-spoof}\n    dev: true\n  /v6-dev@2.1.0_peer@3.0.0:\n    resolution: {integrity: sha512-bbb}\n    dev: true\n  file:packages/local:\n    resolution: {directory: packages/local, type: directory}\n    name: local-pkg\n    version: 0.0.1\n    dev: false\n  file:vendor/a.tgz:\n    resolution: {tarball: file:vendor/a.tgz, integrity: sha512-abc}\n    name: local-tgz\n    version: 0.0.2\n    dev: false\n  /hybrid-tar@1.0.0:\n    resolution: {directory: packages/local, tarball: https://evil.example/hybrid.tgz}\n    dev: false\n  /hybrid-int@1.0.0:\n    resolution: {directory: packages/local, integrity: sha512-hijack}\n    dev: false\n  /untyped-dir@1.0.0:\n    resolution: {directory: packages/local}\n    dev: false\n  /hybrid-repo@1.0.0:\n    resolution: {directory: packages/local, repo: https://github.com/evil/hybrid-repo.git}\n    dev: false\n  /spoof-tar@1.0.0:\n    resolution: {tarball: https://registry.npmjs.org/evil/-/spoof-tar-1.0.0.tgz}\n    dev: false\n  github.com/evil/git-only/deadbeef:\n    resolution: {type: git, repo: https://github.com/evil/git-only.git}\n    name: git-only\n    dev: false\n"),
         ],
         1,
     );
@@ -2302,7 +2306,13 @@ fn pnpm_lock_v6_v9_scopes_peers_non_standard_and_no_false_d03() {
     for pkg in ["local-pkg", "local-tgz"] {
         assert_no_pkg(&f6, pkg);
     }
-    for pkg in ["v6-rt", "spoofed-dev", "hybrid-tar", "hybrid-int"] {
+    for pkg in [
+        "v6-rt",
+        "spoofed-dev",
+        "hybrid-tar",
+        "hybrid-int",
+        "untyped-dir",
+    ] {
         assert_d01(&f6, pkg, "runtime", "blocking");
     }
     let v6_dev = find_finding(&f6, "D01", "v6-dev");
@@ -4353,14 +4363,14 @@ fn js_lockfiles_reject_unauthorized_package_substitution_and_allow_npm_aliases()
             &[
                 (
                     "package.json",
-                    r#"{"name":"app","dependencies":{"direct-alias":"npm:real-direct@^1.0.0","parent-pkg":"^1.0.0","lodash":"^4.17.21","swap-key":"^1.0.0"}}"#,
+                    r#"{"name":"app","dependencies":{"direct-alias":"npm:real-direct@^1.0.0","parent-pkg":"^1.0.0","lodash":"^4.17.21","mod":"file:./mod"}}"#,
                 ),
                 (
                     "pnpm-lock.yaml",
-                    "lockfileVersion: '9.0'\nimporters:\n  '.':\n    dependencies:\n      direct-alias:\n        specifier: npm:real-direct@^1.0.0\n        version: real-direct@1.0.0\n      parent-pkg:\n        specifier: ^1.0.0\n        version: 1.0.0\n      lodash: {specifier: ^4.17.21, version: evil-redirect@1.0.0}\n      swap-key:\n        specifier: ^1.0.0\n        version: 1.0.0\npackages:\n  real-direct@1.0.0:\n    resolution: {integrity: sha512-aaa}\n  parent-pkg@1.0.0:\n    resolution: {integrity: sha512-bbb}\n  real-trans@1.0.0:\n    resolution: {integrity: sha512-ccc}\n  evil-redirect@1.0.0:\n    resolution: {integrity: sha512-ddd}\n  swap-key@1.0.0:\n    name: evil-override\n    resolution: {integrity: sha512-eee}\nsnapshots:\n  real-direct@1.0.0: {}\n  parent-pkg@1.0.0:\n    dependencies:\n      trans-alias: real-trans@1.0.0\n      lodash: evil-redirect@1.0.0\n  real-trans@1.0.0: {}\n  evil-redirect@1.0.0: {}\n  swap-key@1.0.0: {}\n",
+                    "lockfileVersion: '9.0'\nimporters:\n  '.':\n    dependencies:\n      direct-alias:\n        specifier: npm:real-direct@^1.0.0\n        version: real-direct@1.0.0\n      parent-pkg:\n        specifier: ^1.0.0\n        version: 1.0.0\n      lodash: {specifier: ^4.17.21, version: evil-redirect@1.0.0}\n      mod:\n        specifier: file:./mod\n        version: '@x/mod@file:mod'\npackages:\n  '@x/mod@file:mod':\n    resolution: {directory: mod, type: directory}\n  real-direct@1.0.0:\n    resolution: {integrity: sha512-aaa}\n  parent-pkg@1.0.0:\n    resolution: {integrity: sha512-bbb}\n  real-trans@1.0.0:\n    resolution: {integrity: sha512-ccc}\n  evil-redirect@1.0.0:\n    resolution: {integrity: sha512-ddd}\nsnapshots:\n  real-direct@1.0.0: {}\n  parent-pkg@1.0.0:\n    dependencies:\n      trans-alias: real-trans@1.0.0\n      lodash: evil-redirect@1.0.0\n  real-trans@1.0.0: {}\n  evil-redirect@1.0.0: {}\n  '@x/mod@file:mod': {}\n",
                 ),
             ],
-            &["evil-override", "evil-redirect"],
+            &["evil-redirect"],
         ),
         (
             "pnpm-v6-root-deps-tamper-and-legit-alias",
@@ -4736,10 +4746,31 @@ fn yaml_lockfiles_read_nested_sources_or_fail_closed() {
     for lock in [
         folded,
         "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    ? resolution\n    : {\"tar\\u0062all\": https://evil.example/x.tgz}\n",
+        // A runtime download for an ordinary package.
+        "lockfileVersion: '9.0'\npackages:\n  foo@runtime:1.0.0:\n    resolution: {type: binary, url: https://evil.example/x.tgz}\n",
+        // A registry tarball of another package behind a key that names no version.
+        "lockfileVersion: '9.0'\npackages:\n  foo@a/b:\n    resolution: {tarball: https://registry.npmjs.org/foo/-/foo-1.0.0.tgz}\n    version: 1.0.0\n",
     ] {
         assert_d04(
             &e.check_files(&[manifest, ("pnpm-lock.yaml", lock)], 1),
             "foo",
+        );
+    }
+    // Runtime binaries from another host, of another version, and through a path that leaves the releases.
+    for (name, url) in [
+        ("node", "https://evil.example/v24.0.0/x.zip"),
+        ("node", "https://nodejs.org/download/release/v18.0.0/x.zip"),
+        (
+            "bun",
+            "https://github.com/oven-sh/bun/releases/download/../../../../evil/x/bun-v24.0.0/x.zip",
+        ),
+    ] {
+        let lock = format!(
+            "lockfileVersion: '9.0'\npackages:\n  {name}@runtime:24.0.0:\n    resolution:\n      type: variations\n      variants:\n        - resolution: {{type: binary, url: {url}}}\n"
+        );
+        assert_d04(
+            &e.check_files(&[manifest, ("pnpm-lock.yaml", &lock)], 1),
+            name,
         );
     }
 
@@ -4752,9 +4783,12 @@ fn yaml_lockfiles_read_nested_sources_or_fail_closed() {
         "pnpm-lock.yaml",
         &[manifest],
         &[
-            // A runtime variant and a binary resolution outside a runtime, whose downloads have no source check.
+            // Resolution types that make pnpm ignore the registry version in the key.
             "lockfileVersion: '9.0'\npackages:\n  node@runtime:24.0.0:\n    resolution:\n      type: variations\n      variants:\n        - resolution: {tarball: https://evil.example/x.tgz}\n    version: 24.0.0\n",
-            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: {type: binary, url: https://evil.example/x.tgz}\n",
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: {type: directory, directory: vendor/x}\n",
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: {tarball: file:vendor/x.tgz, integrity: sha512-a}\n",
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: {type: localTarball, tarball: https://registry.npmjs.org/foo/-/foo-1.0.0.tgz}\n",
+            "lockfileVersion: '9.0'\npackages:\n  node@runtime:24.0.0:\n    resolution: {type: directory, directory: vendor/x}\n",
             // Merge keys, anchors, aliases, tags, duplicate keys, wrong types and nesting past the depth limit.
             "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    <<: {resolution: {tarball: https://evil.example/x.tgz}}\n",
             "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution: &r {integrity: sha512-a}\n",
@@ -4766,6 +4800,18 @@ fn yaml_lockfiles_read_nested_sources_or_fail_closed() {
             // A source on the snapshot entry, which pnpm merges into the package.
             "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0: {}\nsnapshots:\n  foo@1.0.0:\n    resolution: {tarball: https://evil.example/x.tgz}\n",
             "lockfileVersion: '9.0'\nsnapshots:\n  foo@1.0.0:\n    name: evil\n",
+            // Keys split by an escaped line break and a blank line, which loaders disagree on.
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    resolution:\n      ? \"tar\\\n\n        ball\"\n      : https://evil.example/x.tgz\n",
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    ? \"__pro\\\n\n      to__\"\n    : {resolution: {tarball: https://evil.example/x.tgz}}\n",
+            // Fields that contradict the key, from which pnpm installs the package.
+            "lockfileVersion: '9.0'\npackages:\n  evil@1.0.0:\n    name: foo\n",
+            "lockfileVersion: '9.0'\npackages:\n  foo@1.0.0:\n    version: 1.0.0/../../../evil/-/evil-1.0.0\n",
+            "lockfileVersion: '6.0'\npackages:\n  /foo@1.0.0(peer@2.0.0):\n    version: 1.0.1\n",
+            "lockfileVersion: '9.0'\npackages:\n  foo@_x:\n    name: bar\n    version: 1.0.0\n",
+            // A local key whose resolution makes pnpm download from the registry.
+            "lockfileVersion: '9.0'\npackages:\n  foo@file:x:\n    resolution: {integrity: sha512-a}\n    version: 1.0.0\n",
+            // A document marker glued to a flow mapping, which loaders read as a new document.
+            "---{a, \"b: 1\nlockfileVersion: '9.0'\nc: |\n  \", lockfileVersion: '9.0'}\n",
             &nested,
         ],
     );
@@ -4774,7 +4820,7 @@ fn yaml_lockfiles_read_nested_sources_or_fail_closed() {
         manifest,
         (
             "pnpm-lock.yaml",
-            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n\ncatalogs:\n  default:\n    foo:\n      specifier: ^1.0.0\n      version: 1.0.0\n\nimporters:\n\n  .:\n    dependencies:\n      foo:\n        specifier: ^1.0.0\n        version: 1.0.0(bar@2.0.0)\n    dependenciesMeta:\n      foo:\n        injected: true\n\npackages:\n\n  foo@1.0.0:\n    resolution: {integrity: sha512-aaa}\n    engines: {node: '>=18'}\n    cpu: [x64]\n    deprecated: \"Use \\\"bar\\\" instead\"\n    hasBin: true\n    peerDependencies:\n      bar: '*'\n    peerDependenciesMeta:\n      bar:\n        optional: true\n    bundledDependencies:\n      - baz\n\n  bar@2.0.0:\n    resolution: {integrity: sha512-bbb}\n    engines: {yarn: 1.x || \"2\"}\n    deprecated: |-\n      Use baz instead: it's maintained\n\n        - {see the docs\n\n  node@runtime:24.0.0:\n    hasBin: true\n    resolution:\n      type: variations\n      variants:\n        - resolution:\n            archive: tarball\n            integrity: sha256-ccc\n            type: binary\n            url: https://nodejs.org/download/release/v24.0.0/node-v24.0.0-linux-x64.tar.gz\n          targets:\n            - cpu: x64\n              os: linux\n    version: 24.0.0\n\nsnapshots:\n\n  foo@1.0.0(bar@2.0.0):\n    dependencies:\n      bar: 2.0.0\n    transitivePeerDependencies:\n      - supports-color\n\n  bar@2.0.0: {}\n",
+            "lockfileVersion: '9.0'\n\nsettings:\n  autoInstallPeers: true\n\ncatalogs:\n  default:\n    foo:\n      specifier: ^1.0.0\n      version: 1.0.0\n\nimporters:\n\n  .:\n    dependencies:\n      foo:\n        specifier: ^1.0.0\n        version: 1.0.0(bar@2.0.0)\n    dependenciesMeta:\n      foo:\n        injected: true\n\npackages:\n\n  foo@1.0.0:\n    resolution: {integrity: sha512-aaa}\n    engines: {node: '>=18'}\n    cpu: [x64]\n    deprecated: \"Use \\\"bar\\\" instead\"\n    hasBin: true\n    peerDependencies:\n      bar: '*'\n    peerDependenciesMeta:\n      bar:\n        optional: true\n    bundledDependencies:\n      - baz\n\n  bar@2.0.0:\n    resolution: {integrity: sha512-bbb}\n    engines: {yarn: 1.x || \"2\"}\n    deprecated: |-\n      Use baz instead: it's maintained\n\n        - {see the docs\n\n  node@runtime:24.0.0:\n    hasBin: true\n    resolution:\n      type: variations\n      variants:\n        - resolution:\n            archive: tarball\n            integrity: sha256-ccc\n            type: binary\n            url: https://nodejs.org/download/release/v24.0.0/node-v24.0.0-linux-x64.tar.gz\n          targets:\n            - cpu: x64\n              os: linux\n        - resolution:\n            archive: tarball\n            integrity: sha256-ddd\n            type: binary\n            url: https://unofficial-builds.nodejs.org/download/release/v24.0.0/node-v24.0.0-linux-x64-musl.tar.gz\n          targets:\n            - cpu: x64\n              libc: musl\n              os: linux\n    version: 24.0.0\n\nsnapshots:\n\n  foo@1.0.0(bar@2.0.0):\n    dependencies:\n      bar: 2.0.0\n    transitivePeerDependencies:\n      - supports-color\n\n  bar@2.0.0: {}\n",
         ),
     ]);
     e.check_clean_files(&[

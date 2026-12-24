@@ -3,7 +3,6 @@ use super::common::{
     extract_npm_alias_name, is_authorized_alias, is_concrete_semver_like, is_local_js_protocol,
     is_non_standard_npm_spec, is_standard_npm_tarball_url, propagate_scopes_by_name, push_js_d04,
     record_js_entry, record_npm_alias, split_npm_name_and_spec, split_npm_name_version,
-    split_valid_npm_pkg_name,
 };
 use super::yaml::parse_yaml_documents;
 use crate::ir::{Ecosystem, Scope};
@@ -19,7 +18,7 @@ struct PnpmLock {
     root: PnpmImporter,
     importers: BTreeMap<String, PnpmImporter>,
     packages: BTreeMap<String, PnpmPackage>,
-    snapshots: BTreeMap<String, PnpmPackage>,
+    snapshots: BTreeMap<String, PnpmSnapshot>,
 }
 
 #[derive(Default, Deserialize)]
@@ -59,19 +58,28 @@ struct PnpmPackage {
     deps: PnpmDeps,
 }
 
-#[derive(Default, PartialEq, Deserialize)]
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct PnpmSnapshot {
+    name: Option<String>,
+    version: Option<String>,
+    resolution: Option<serde_json::Value>,
+    #[serde(flatten)]
+    deps: PnpmDeps,
+}
+
+#[derive(Default, Deserialize)]
 #[serde(default)]
 struct PnpmResolution {
     #[serde(rename = "type")]
     res_type: Option<String>,
     tarball: Option<String>,
     repo: Option<String>,
-    directory: Option<String>,
-    integrity: Option<String>,
+    url: Option<String>,
     variants: Vec<PnpmVariant>,
 }
 
-#[derive(PartialEq, Deserialize)]
+#[derive(Deserialize)]
 struct PnpmVariant {
     resolution: PnpmResolution,
 }
@@ -81,7 +89,6 @@ struct ScannedPnpmLock {
     runtime_seeds: HashSet<String>,
     dev_seeds: HashSet<String>,
     edges: HashMap<String, Vec<String>>,
-    trans_aliases: HashSet<(String, String)>,
     unverified_root_aliases: Vec<(String, String)>,
     importer_redirects: Vec<(String, String, Scope)>,
     packages: Vec<(String, PnpmPackage)>,
@@ -114,73 +121,31 @@ pub(super) fn parse(
             record_npm_alias(dep_key, spec, &mut root_aliases);
         }
     }
-    for (raw_key, pkg) in &scanned.packages {
-        let key = raw_key.trim_start_matches('/');
-        if let Some(explicit) = pkg.name.as_deref()
-            && split_valid_npm_pkg_name(explicit).is_some()
-            && let Some((key_name, key_spec)) = split_npm_name_and_spec(key)
-            && !is_local_js_protocol(key_spec)
-            && key_name != explicit
-        {
-            scanned
-                .edges
-                .entry(key_name.to_string())
-                .or_default()
-                .push(explicit.to_string());
-        }
-    }
-
     let propagated =
         propagate_scopes_by_name(&scanned.runtime_seeds, &scanned.dev_seeds, &scanned.edges);
     let mut dedup: JsDepMap = BTreeMap::new();
     let mut has_unparseable_entry = false;
 
     for (raw_key, pkg) in scanned.packages {
-        let split = split_npm_name_version(&raw_key);
-        let key = raw_key.trim_start_matches('/');
-        let name = if let Some(explicit) = pkg.name.as_deref() {
-            if split_valid_npm_pkg_name(explicit).is_none() {
-                has_unparseable_entry = true;
-                continue;
-            }
-            explicit.to_string()
-        } else if let Some((n, _)) = split.as_ref() {
-            n.clone()
-        } else if is_non_standard_pnpm_key(key) || is_local_js_protocol(key) {
-            key.to_string()
+        let identity = registry_identity(&raw_key);
+        let non_std_source = non_standard_pnpm_source(&raw_key, &pkg, identity.as_ref());
+        let (name, version) = if non_std_source.is_some() {
+            let slot = split_npm_name_version(&raw_key).map(|(name, _)| name);
+            let name = pkg.name.or(slot).unwrap_or(raw_key);
+            let locked = pkg.version.or(identity.map(|(_, version)| version));
+            (name, locked.filter(|v| is_concrete_semver_like(v)))
+        } else if is_local_package(&raw_key, &pkg.resolution) {
+            continue;
+        } else if let Some((name, version)) = identity
+            && has_registry_shape(&raw_key, &pkg.resolution)
+            && pkg.name.is_none_or(|n| n == name)
+            && pkg.version.is_none_or(|v| v == version)
+        {
+            (name, Some(version))
         } else {
             has_unparseable_entry = true;
             continue;
         };
-
-        let version = pkg
-            .version
-            .clone()
-            .filter(|v| is_concrete_semver_like(v))
-            .or_else(|| {
-                split
-                    .as_ref()
-                    .map(|(_, v)| v.clone())
-                    .filter(|v| is_concrete_semver_like(v))
-            });
-
-        let mut non_std_source =
-            non_standard_pnpm_source(&raw_key, &pkg, &name, version.as_deref());
-        if is_local_pnpm_package(&raw_key, &pkg, non_std_source.is_some()) {
-            continue;
-        }
-        if non_std_source.is_none()
-            && let Some((key_name, key_spec)) = split_npm_name_and_spec(key)
-            && !is_local_js_protocol(key_spec)
-        {
-            let root_ok = is_authorized_alias(key_name, &name, &root_aliases);
-            let trans_ok = !pkg_seeds.direct_non_alias_slots.contains(key_name)
-                && is_authorized_alias(key_name, &name, &scanned.trans_aliases);
-            if !root_ok && !trans_ok {
-                non_std_source = Some(format!("unauthorized alias {key_name} -> {name}"));
-            }
-        }
-
         let scope = match (propagated.get(&name).copied(), pkg.dev.as_deref()) {
             (Some(Scope::Runtime), _) | (_, Some("false")) => Scope::Runtime,
             (_, Some("true")) | (Some(Scope::Dev), None) => Scope::Dev,
@@ -250,15 +215,9 @@ fn read_pnpm_lock(content: &str) -> Option<ScannedPnpmLock> {
             record_importer(importer, &mut scanned);
         }
         for (raw_key, pkg) in lock.packages {
-            if has_unchecked_source(&raw_key, &pkg.resolution) {
-                return None;
-            }
-            if let Some(slot) = split_npm_name_version(&raw_key)
-                .map(|(name, _)| name)
-                .or_else(|| pkg.name.clone())
-            {
-                let name = pkg.name.as_deref().unwrap_or(&slot);
-                record_edges(&slot, name, &pkg.deps, &mut scanned);
+            let key_name = split_npm_name_version(&raw_key).map(|(name, _)| name);
+            if let Some(name) = pkg.name.clone().or(key_name) {
+                record_edges(name, &pkg.deps, &mut scanned);
             }
             scanned.packages.push((raw_key, pkg));
         }
@@ -266,12 +225,12 @@ fn read_pnpm_lock(content: &str) -> Option<ScannedPnpmLock> {
             // pnpm merges snapshots into `packages` but never writes package identity here.
             if snapshot.name.is_some()
                 || snapshot.version.is_some()
-                || snapshot.resolution != PnpmResolution::default()
+                || snapshot.resolution.is_some()
             {
                 return None;
             }
             if let Some((name, _)) = split_npm_name_version(key) {
-                record_edges(&name, &name, &snapshot.deps, &mut scanned);
+                record_edges(name, &snapshot.deps, &mut scanned);
             }
         }
     }
@@ -284,17 +243,88 @@ fn is_supported_lockfile_version(version: &str) -> bool {
         && parts.all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// Only runtimes such as `node@runtime:24.0.0` resolve to platform binaries. Anywhere else, and for
-/// package sources listed as variants, the download would escape the source checks.
-fn has_unchecked_source(raw_key: &str, resolution: &PnpmResolution) -> bool {
-    matches!(
-        resolution.res_type.as_deref(),
-        Some("variations" | "binary")
-    ) && !raw_key.contains("@runtime:")
-        || resolution.variants.iter().any(|v| {
-            v.resolution.tarball.is_some()
-                || v.resolution.repo.is_some()
-                || v.resolution.directory.is_some()
+/// The name and version pnpm installs from the registry, which it reads from the key alone.
+fn registry_identity(raw_key: &str) -> Option<(String, String)> {
+    let (name, spec) = split_npm_name_version(raw_key)?;
+    let version = spec.strip_prefix("runtime:").unwrap_or(&spec);
+    is_concrete_semver_like(version).then(|| (name, version.to_string()))
+}
+
+/// pnpm fetches by resolution type, so any other type or a `file:` tarball ignores the key.
+fn has_registry_shape(raw_key: &str, resolution: &PnpmResolution) -> bool {
+    if raw_key.contains("@runtime:") {
+        return binary_urls(resolution).is_some();
+    }
+    resolution.res_type.is_none() && !has_file_tarball(resolution)
+}
+
+fn is_local_package(raw_key: &str, resolution: &PnpmResolution) -> bool {
+    let key = raw_key.trim_start_matches('/');
+    let spec = split_npm_name_and_spec(key).map_or(key, |(_, spec)| spec);
+    is_local_js_protocol(spec)
+        && match resolution.res_type.as_deref() {
+            Some(kind) => kind == "directory",
+            None => has_file_tarball(resolution),
+        }
+}
+
+fn has_file_tarball(resolution: &PnpmResolution) -> bool {
+    resolution
+        .tarball
+        .as_deref()
+        .is_some_and(|url| starts_with_ignore_ascii_case(url, "file:"))
+}
+
+/// The platform downloads of a runtime such as `node@runtime:24.0.0`.
+fn binary_urls(resolution: &PnpmResolution) -> Option<Vec<&str>> {
+    match resolution.res_type.as_deref()? {
+        "binary" => Some(vec![resolution.url.as_deref()?]),
+        "variations" => resolution
+            .variants
+            .iter()
+            .map(|variant| match variant.resolution.res_type.as_deref() {
+                Some("binary") => variant.resolution.url.as_deref(),
+                _ => None,
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// Whether `url` is a file in the release directory of exactly this runtime version on a host pnpm
+/// uses by default. Node publishes its musl builds on `unofficial-builds.nodejs.org`.
+fn is_official_runtime_url(url: &str, name: &str, version: &str) -> bool {
+    let (bases, tag): (&[&str], _) = match name {
+        "node" => (
+            &[
+                "https://nodejs.org/download/",
+                "https://unofficial-builds.nodejs.org/download/",
+            ],
+            "v",
+        ),
+        "deno" => (
+            &["https://github.com/denoland/deno/releases/download/"],
+            "v",
+        ),
+        "bun" => (
+            &["https://github.com/oven-sh/bun/releases/download/"],
+            "bun-v",
+        ),
+        _ => return false,
+    };
+    bases
+        .iter()
+        .find_map(|base| url.strip_prefix(base))
+        .is_some_and(|path| {
+            !path.contains("..")
+                && path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._+/".contains(&b))
+                && path
+                    .rsplit('/')
+                    .nth(1)
+                    .and_then(|dir| dir.strip_prefix(tag))
+                    == Some(version)
         })
 }
 
@@ -314,9 +344,12 @@ fn record_importer(importer: PnpmImporter, scanned: &mut ScannedPnpmLock) {
                 ImporterDep::Version(version) => (None, Some(version)),
                 ImporterDep::Entry { specifier, version } => (specifier, version),
             };
-            if let Some(target) = version.as_deref().and_then(extract_pnpm_dep_target) {
+            let locator = version.as_deref().unwrap_or_default();
+            if let Some(target) = extract_pnpm_dep_target(locator) {
                 seeds.insert(target.clone());
-                if target != dep_key {
+                let is_local = split_npm_name_and_spec(locator)
+                    .is_some_and(|(_, spec)| is_local_js_protocol(spec));
+                if target != dep_key && !is_local {
                     scanned
                         .importer_redirects
                         .push((dep_key.clone(), target, scope));
@@ -330,31 +363,6 @@ fn record_importer(importer: PnpmImporter, scanned: &mut ScannedPnpmLock) {
     }
 }
 
-fn is_local_pnpm_package(raw_key: &str, pkg: &PnpmPackage, has_non_std: bool) -> bool {
-    let has_local_tarball = pkg
-        .resolution
-        .tarball
-        .as_deref()
-        .is_some_and(|u| starts_with_ignore_ascii_case(u, "file:"));
-    if ((pkg.resolution.integrity.is_some() || pkg.resolution.tarball.is_some())
-        && !has_local_tarball)
-        || has_non_std
-    {
-        return false;
-    }
-    if pkg.resolution.directory.is_some()
-        || pkg.resolution.res_type.as_deref() == Some("directory")
-        || has_local_tarball
-    {
-        return true;
-    }
-    let key = raw_key.trim_start_matches('/');
-    if is_local_js_protocol(key) {
-        return true;
-    }
-    split_npm_name_and_spec(key).is_some_and(|(_, spec)| is_local_js_protocol(spec))
-}
-
 fn is_non_standard_pnpm_key(key: &str) -> bool {
     starts_with_ignore_ascii_case(key, "github.com/")
         || starts_with_ignore_ascii_case(key, "gitlab.com/")
@@ -365,8 +373,7 @@ fn is_non_standard_pnpm_key(key: &str) -> bool {
 fn non_standard_pnpm_source(
     raw_key: &str,
     pkg: &PnpmPackage,
-    name: &str,
-    version: Option<&str>,
+    identity: Option<&(String, String)>,
 ) -> Option<String> {
     if let Some(repo) = pkg.resolution.repo.as_ref() {
         return Some(repo.clone());
@@ -374,13 +381,20 @@ fn non_standard_pnpm_source(
     if pkg.resolution.res_type.as_deref() == Some("git") {
         return Some(raw_key.to_string());
     }
-    if let Some(tarball) = pkg.resolution.tarball.as_ref()
-        && !starts_with_ignore_ascii_case(tarball, "file:")
+    if let Some(url) = binary_urls(&pkg.resolution)
+        .into_iter()
+        .flatten()
+        .find(|url| !identity.is_some_and(|(name, v)| is_official_runtime_url(url, name, v)))
     {
-        if !is_standard_npm_tarball_url(tarball, name, version) {
-            return Some(tarball.clone());
-        }
-        return None;
+        return Some(url.to_string());
+    }
+    if let Some(tarball) = pkg.resolution.tarball.as_ref()
+        && !has_file_tarball(&pkg.resolution)
+    {
+        let is_standard = identity.is_some_and(|(name, version)| {
+            is_standard_npm_tarball_url(tarball, name, Some(version))
+        });
+        return (!is_standard).then(|| tarball.clone());
     }
     let key = raw_key.trim_start_matches('/');
     if is_non_standard_pnpm_key(key) {
@@ -407,15 +421,10 @@ fn extract_pnpm_dep_target(val: &str) -> Option<String> {
     None
 }
 
-fn record_edges(slot: &str, name: &str, deps: &PnpmDeps, scanned: &mut ScannedPnpmLock) {
-    let entry = scanned.edges.entry(name.to_string()).or_default();
+fn record_edges(name: String, deps: &PnpmDeps, scanned: &mut ScannedPnpmLock) {
+    let entry = scanned.edges.entry(name).or_default();
     for (dep, version) in deps.dependencies.iter().chain(&deps.optional_dependencies) {
         entry.push(dep.clone());
-        if let Some(real) = extract_pnpm_dep_target(version) {
-            if real != *dep && ![slot, name].iter().any(|own| *own == dep || *own == real) {
-                scanned.trans_aliases.insert((dep.clone(), real.clone()));
-            }
-            entry.push(real);
-        }
+        entry.extend(extract_pnpm_dep_target(version));
     }
 }
