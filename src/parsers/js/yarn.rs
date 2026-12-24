@@ -202,7 +202,7 @@ fn parse_berry_entries(content: &str) -> Option<Vec<YarnEntry>> {
             let mut entry = YarnEntry {
                 specifiers: header.split(',').map(|s| s.trim().to_string()).collect(),
                 version: fields.version,
-                resolution: fields.resolution,
+                resolution: Some(fields.resolution?),
                 ..YarnEntry::default()
             };
             let runtime = fields.dependencies.iter();
