@@ -4005,6 +4005,7 @@ fn package_json_overrides_resolutions_and_exec_gist_patch_protocols_emit_d04() {
       ".": "https://evil.example/np.tgz",
       "child": "exec:./build.js"
     },
+    "scp-git": "git@github.com:evil/r.git",
     "ge-two@>=1.0.0": "patch:ge-two@git%2Bhttps%3A%2F%2Fevil.example%2Fr.git",
     "no-inner-name": "patch:https%3A%2F%2Fevil.example%2Fb.tgz#./p.patch",
     "local-patch": "patch:local-patch@npm%3A1.0.0#./patches/a.patch"
@@ -4034,6 +4035,7 @@ fn package_json_overrides_resolutions_and_exec_gist_patch_protocols_emit_d04() {
             "inner-patch",
             "nested-parent",
             "no-inner-name",
+            "scp-git",
         ],
     );
 

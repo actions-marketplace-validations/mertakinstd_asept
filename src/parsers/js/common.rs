@@ -551,6 +551,10 @@ pub(super) fn is_non_standard_npm_spec(spec: &str) -> bool {
     ]
     .iter()
     .any(|p| starts_with_ignore_ascii_case(s, p))
+        // SCP-style Git remote: `user@host:path`.
+        || s.split_once(':').is_some_and(|(remote, _)| {
+            remote.rsplit_once('@').is_some_and(|(_, host)| host.contains('.'))
+        })
     {
         return true;
     }
