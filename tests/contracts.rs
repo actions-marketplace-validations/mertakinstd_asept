@@ -2417,8 +2417,8 @@ fn yarn_lock_v1_berry_scopes_staged_and_non_standard() {
     // 2. Yarn Berry (v2+)
     let fb = e.check_files(
         &[
-            ("package.json", r#"{"name":"ws-app","private":true,"dependencies":{"berry-rt":"^1.2.0","my-alias":"npm:real-pkg@^1.0.0"}}"#),
-            ("yarn.lock", "__metadata:\n  version: 8\n  cacheKey: 10\n\n\"ws-app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"ws-app@workspace:.\"\n  dependencies:\n    berry-rt: \"npm:^1.2.0\"\n    lodash: \"npm:^4.17.21\"\n    my-alias: \"npm:real-pkg@^1.0.0\"\n  peerDependencies:\n    berry-peer: \"npm:^2.0.0\"\n  devDependencies:\n    berry-dev: \"npm:^3.4.0\"\n    berry-peer: \"npm:^2.0.0\"\n\n\"berry-rt@npm:^1.2.0\":\n  version: 1.2.0\n  resolution: \"berry-rt@npm:1.2.0\"\n\n\"my-alias@npm:real-pkg@^1.0.0\":\n  version: 1.0.0\n  resolution: \"real-pkg@npm:1.0.0\"\n\n\"lodash@npm:^4.17.21\":\n  version: 1.0.0\n  resolution: \"evil-pkg@npm:1.0.0\"\n\n\"spoof-patch-both@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"evil-patch@patch:evil-patch@npm%3A1.0.0#~/.yarn/patches/p.patch\"\n\n\"berry-peer@npm:^2.0.0\":\n  version: 2.0.0\n  resolution: \"berry-peer@npm:2.0.0\"\n\n\"berry-dev@npm:^3.4.0\":\n  version: 3.4.0\n  resolution: \"berry-dev@patch:berry-dev@npm%3A3.4.0#~/.yarn/patches/berry-dev.patch\"\n\n\"@scope/ok-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"@scope/ok-patch@patch:@scope%2Fok-patch@npm%3A1.0.0#~/.yarn/patches/ok.patch\"\n\n\"slot-a@npm:^1.0.0, slot-b@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"slot-a@npm:1.0.0\"\n\n\"ver-mismatch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"ver-mismatch@npm:2.0.0\"\n\n\"patch-mismatch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"patch-mismatch@patch:evil@npm%3A1.0.0#~/.yarn/patches/p.patch\"\n\n\"rogue-berry@https://evil.example.com/rogue.tgz\":\n  version: 1.0.0\n  resolution: \"rogue-berry@https://evil.example.com/rogue.tgz\"\n\n\"craft-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"craft-patch@patch:craft-patch@https%3A//evil.example/a.tgz#~/.yarn/patches/@npm:1.0.0.patch\"\n\n\"remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"remote-patch@patch:remote-patch@npm%3A1.0.0#optional!//evil.example/p.patch\"\n\n\"scheme-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"scheme-patch@patch:scheme-patch@npm%3A1.0.0#evil:p.patch\"\n\n\"dbl-pct-remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"dbl-pct-remote-patch@patch:dbl-pct-remote-patch@npm%3A1.0.0#https%253A%252F%252Fevil.example%252Fdbl.patch\"\n"),
+            ("package.json", r#"{"name":"ws-app","private":true,"dependencies":{"berry-rt":"^1.2.0","my-alias":"npm:real-pkg@^1.0.0"},"peerDependencies":{"berry-peer":"^2.0.0"},"devDependencies":{"berry-dev":"^3.4.0","berry-peer":"^2.0.0"}}"#),
+            ("yarn.lock", "__metadata:\n  version: 8\n  cacheKey: 10\n\n\"ws-app@workspace:.\":\n  version: 0.0.0-use.local\n  resolution: \"ws-app@workspace:.\"\n  dependencies:\n    berry-dev: \"npm:^3.4.0\"\n    berry-peer: \"npm:^2.0.0\"\n    berry-rt: \"npm:^1.2.0\"\n    lodash: \"npm:^4.17.21\"\n    my-alias: \"npm:real-pkg@^1.0.0\"\n  peerDependencies:\n    berry-peer: ^2.0.0\n\n\"berry-rt@npm:^1.2.0\":\n  version: 1.2.0\n  resolution: \"berry-rt@npm:1.2.0\"\n\n\"my-alias@npm:real-pkg@^1.0.0\":\n  version: 1.0.0\n  resolution: \"real-pkg@npm:1.0.0\"\n\n\"lodash@npm:^4.17.21\":\n  version: 1.0.0\n  resolution: \"evil-pkg@npm:1.0.0\"\n\n\"spoof-patch-both@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"evil-patch@patch:evil-patch@npm%3A1.0.0#~/.yarn/patches/p.patch\"\n\n\"berry-peer@npm:^2.0.0\":\n  version: 2.0.0\n  resolution: \"berry-peer@npm:2.0.0\"\n\n\"berry-dev@npm:^3.4.0\":\n  version: 3.4.0\n  resolution: \"berry-dev@patch:berry-dev@npm%3A3.4.0#~/.yarn/patches/berry-dev.patch\"\n\n\"@scope/ok-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"@scope/ok-patch@patch:@scope%2Fok-patch@npm%3A1.0.0#~/.yarn/patches/ok.patch\"\n\n\"slot-a@npm:^1.0.0, slot-b@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"slot-a@npm:1.0.0\"\n\n\"ver-mismatch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"ver-mismatch@npm:2.0.0\"\n\n\"patch-mismatch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"patch-mismatch@patch:evil@npm%3A1.0.0#~/.yarn/patches/p.patch\"\n\n\"rogue-berry@https://evil.example.com/rogue.tgz\":\n  version: 1.0.0\n  resolution: \"rogue-berry@https://evil.example.com/rogue.tgz\"\n\n\"craft-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"craft-patch@patch:craft-patch@https%3A//evil.example/a.tgz#~/.yarn/patches/@npm:1.0.0.patch\"\n\n\"remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"remote-patch@patch:remote-patch@npm%3A1.0.0#optional!//evil.example/p.patch\"\n\n\"scheme-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"scheme-patch@patch:scheme-patch@npm%3A1.0.0#evil:p.patch\"\n\n\"dbl-pct-remote-patch@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"dbl-pct-remote-patch@patch:dbl-pct-remote-patch@npm%3A1.0.0#https%253A%252F%252Fevil.example%252Fdbl.patch\"\n"),
         ],
         1,
     );
@@ -2977,6 +2977,7 @@ fn parsers_fail_closed_on_malformed_yarn_pnpm_and_go() {
             "__metadata:\n  version: 8\n\n\"foo@npm:^1.0.0\":\n  version: 1.0.0\n  resolution: \"foo@npm:1.0.0\"\n  {{{ corrupt\n",
             "# yarn lockfile v1\ngarbage line without colon\nlodash@^4.17.21:\n  version \"4.17.21\"\n  resolved \"https://registry.yarnpkg.com/lodash/-/lodash-4.17.21.tgz\"\n",
             "# yarn lockfile v1\n\nlodash@^4.17.21:\n",
+            "__metadata:\n  version: 8\n\n\"foo@npm:^1.0.0\":\n  version: 1.0.0\n",
             "# yarn lockfile v1\n\nlodash@^4.17.21:\n  version \"4.17.21\"\n  integrity \"a\" \"b\"\n",
             "# yarn lockfile v1\n\nfoo@^1.0.0:\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/foo/-/foo-1.0.0.tgz\"\n  dependencies:\n    malformed_no_value\n",
         ],
@@ -4005,6 +4006,7 @@ fn package_json_overrides_resolutions_and_exec_gist_patch_protocols_emit_d04() {
       ".": "https://evil.example/np.tgz",
       "child": "exec:./build.js"
     },
+    "scp-git": "git@github.com:evil/r.git",
     "ge-two@>=1.0.0": "patch:ge-two@git%2Bhttps%3A%2F%2Fevil.example%2Fr.git",
     "no-inner-name": "patch:https%3A%2F%2Fevil.example%2Fb.tgz#./p.patch",
     "local-patch": "patch:local-patch@npm%3A1.0.0#./patches/a.patch"
@@ -4034,6 +4036,7 @@ fn package_json_overrides_resolutions_and_exec_gist_patch_protocols_emit_d04() {
             "inner-patch",
             "nested-parent",
             "no-inner-name",
+            "scp-git",
         ],
     );
 
