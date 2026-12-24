@@ -7,6 +7,10 @@ and Asept adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- **JavaScript / TypeScript:** SCP-style Git specifiers such as `git@github.com:owner/repo` emit `D04`, Yarn Berry dev dependencies are no longer reported as `runtime`, and Berry `yarn.lock` entries without a `resolution` fail closed with `D03`.
+
 ## [0.1.2] - 2026-12-24
 
 This release reads several files and options that 0.1.1 skipped, so a repository that passed before may report new `D03` or `D04` findings.
